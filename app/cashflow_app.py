@@ -664,11 +664,11 @@ def delete_piggy_bank_movement(
         if movement["purpose"] in ("vacation_deposit", "vacation_existing_deposit"):
             raise HTTPException(422, "Это отпускные. Пополнение меняется через запись отпуска в настройках")
         # A linked movement is one half of an operation; deleting it alone
-        # would leave the income or the bill remainder pointing nowhere.
+        # would leave the income or payment without its piggy-bank movement.
         if movement["income_transaction_id"] is not None:
             raise HTTPException(422, "Это пополнение создано доходом: измените или удалите сам доход")
         if movement["bill_payment_id"] is not None:
-            raise HTTPException(422, "Это остаток обязательного платежа: измените сумму в самом платеже")
+            raise HTTPException(422, "Эта операция связана с обязательным платежом. Измените сам платёж")
         if movement["expense_transaction_id"] is not None:
             raise HTTPException(422, "Это трата из копилки: измените или удалите саму трату")
         if movement["purpose"] == "cap_excess":

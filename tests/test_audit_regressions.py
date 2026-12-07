@@ -344,6 +344,65 @@ def test_paid_bill_actual_amount_can_return_remainder_to_budget_or_piggy(client)
     assert transaction['remainder_amount'] == 3000
 
 
+def test_bill_overrun_from_piggy_is_linked_and_can_be_reversed(client):
+    bill = client.post('/api/bill-rules', json={
+        'title': 'Интернет', 'amount': 2000, 'day_of_month': 15, 'effective_date': '2026-09-01'
+    }).json()
+    payment = client.post(f"/api/bills/{bill['id']}/pay", json={'due_date': '2026-09-15'}).json()
+    assert client.post('/api/piggy-bank/deposit', json={'amount': 700}).status_code == 200
+    before = cashflow_snapshot(1)
+    path = f"/api/bill-payments/{payment['id']}"
+
+    for payload in ({'amount': 2500, 'overrun_source': 'piggy'}, {'amount': 2500}):
+        response = client.put(path, json=payload)
+        assert response.status_code == 200, response.text
+        assert response.json()['overrun_from_piggy'] == 500
+    piggy = client.get('/api/piggy-bank').json()
+    assert piggy['balance'] == 200
+    movement, = [m for m in piggy['movements'] if m['bill_payment_id'] == payment['id']]
+    assert (movement['direction'], movement['amount'], movement['movement_date']) == ('withdraw', 500, '2026-09-15')
+    assert client.delete(f"/api/piggy-bank/movements/{movement['id']}").status_code == 422
+    after = cashflow_snapshot(1)
+    for key in ('spent_today', 'available_today', 'card_balance', 'buffer_balance'):
+        assert after[key] == before[key]
+
+    for endpoint in ('/api/plan', '/api/transactions'):
+        row = next(r for r in client.get(endpoint).json() if r['amount'] == 2500)
+        assert (row['overrun_source'], row['overrun_from_piggy'], row['remainder_destination']) == ('piggy', 500, 'budget')
+    restore_user_data(1, export_user_data(1))
+    assert piggy_bank_balance(1) == 200
+    restored = client.get('/api/plan').json()[0]
+    assert restored['overrun_from_piggy'] == 500
+    path = f"/api/bill-payments/{restored['payment_id']}"
+
+    assert client.put(path, json={'amount': 2800, 'overrun_source': 'piggy'}).status_code == 422
+    assert client.get('/api/plan').json()[0]['amount'] == 2500
+    assert piggy_bank_balance(1) == 200
+    assert client.put(path, json={'amount': 2500, 'overrun_source': 'budget'}).status_code == 200
+    assert piggy_bank_balance(1) == 700
+    assert cashflow_snapshot(1)['spent_today'] == before['spent_today'] + 500
+
+
+def test_bill_overrun_checks_the_payment_date_and_keeps_goal_money(client, monkeypatch):
+    bill = client.post('/api/bill-rules', json={
+        'title': 'Интернет', 'amount': 2000, 'day_of_month': 15, 'effective_date': '2026-09-01'
+    }).json()
+    payment = client.post(f"/api/bills/{bill['id']}/pay", json={'due_date': '2026-09-15'}).json()
+    payload = {'amount': 2500, 'overrun_source': 'piggy'}
+    path = f"/api/bill-payments/{payment['id']}"
+    goal = client.post('/api/piggy-goals', json={'title': 'Поездка', 'target': 1000}).json()['goals'][0]
+    assert client.post('/api/piggy-bank/deposit', json={'amount': 600, 'goal_id': goal['id']}).status_code == 200
+    assert client.put(path, json=payload).status_code == 422
+    monkeypatch.setattr(clock, 'today', lambda: date(2026, 9, 16))
+    assert client.post('/api/piggy-bank/deposit', json={'amount': 700}).status_code == 200
+    # Free money exists today, but at the payment date the withdrawal must also fit the history.
+    response = client.put(path, json={'amount': 2700, 'overrun_source': 'piggy'})
+    assert response.status_code == 422
+    assert 'на дату операции' in response.json()['detail']
+    assert client.get('/api/plan').json()[0]['amount'] == 2000
+    assert piggy_bank_balance(1) == 1300
+
+
 def test_bill_remainder_edit_rolls_back_if_it_would_overdraw_piggy(client):
     bill = client.post('/api/bill-rules', json={
         'title': 'Коммуналка', 'amount': 10000, 'day_of_month': 10, 'effective_date': '2026-09-01'

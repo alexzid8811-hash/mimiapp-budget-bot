@@ -254,28 +254,33 @@ def bill_events(uid, start, end):
                         'payment_id': None,
                         'remainder_destination': 'budget',
                         'remainder_amount': 0,
+                        'overrun_source': 'budget',
+                        'overrun_from_piggy': 0,
                     }
     with connect() as con:
         for row in con.execute(
             "SELECT t.bill_rule_id,t.bill_due_date,t.id AS payment_id,t.amount,t.note,t.category_id,"
-            "t.bill_planned_amount,t.tx_date,p.amount AS remainder_amount "
+            "t.bill_planned_amount,t.tx_date,p.direction AS piggy_direction,p.amount AS piggy_amount "
             "FROM transactions t LEFT JOIN piggy_bank_movements p "
             "ON p.user_id=t.user_id AND p.bill_payment_id=t.id "
             "WHERE t.user_id=? AND t.bill_rule_id IS NOT NULL AND t.bill_due_date BETWEEN ? AND ?",
             (uid, start.isoformat(), end.isoformat())):
             key = (row['bill_rule_id'], row['bill_due_date'])
+            planned = row['bill_planned_amount']
             event = events.setdefault(key, {
                 'id': row['bill_rule_id'], 'title': row['note'], 'category_id': row['category_id'],
-                'due_date': row['bill_due_date'], 'planned_amount': row['bill_planned_amount'] or row['amount'],
+                'due_date': row['bill_due_date'], 'planned_amount': row['amount'],
             })
             event.update(
                 amount=row['amount'],
-                planned_amount=row['bill_planned_amount'] or event.get('planned_amount') or row['amount'],
+                planned_amount=event['planned_amount'] if planned is None else planned,
                 paid=True,
                 paid_on=row['tx_date'],
                 payment_id=row['payment_id'],
-                remainder_destination='piggy' if row['remainder_amount'] is not None else 'budget',
-                remainder_amount=row['remainder_amount'] or 0,
+                remainder_destination='piggy' if row['piggy_direction'] == 'deposit' else 'budget',
+                remainder_amount=row['piggy_amount'] if row['piggy_direction'] == 'deposit' else 0,
+                overrun_source='piggy' if row['piggy_direction'] == 'withdraw' else 'budget',
+                overrun_from_piggy=row['piggy_amount'] if row['piggy_direction'] == 'withdraw' else 0,
             )
     # A monthly bill is due once a month, a yearly one once a year. Moving its
     # day mid-period leaves an occurrence in both the old and the new version

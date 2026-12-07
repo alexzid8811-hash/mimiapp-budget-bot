@@ -210,8 +210,8 @@ def budget_ops(uid: int, mode: str) -> list[BudgetOp]:
         irregular_input, result, _settings = ran
         splits = result.splits
     with connect() as con:
-        remainders = {r["bill_payment_id"]: r for r in con.execute(
-            "SELECT p.id,p.amount,p.bill_payment_id,t.from_account_id,t.to_account_id,t.amount AS moved "
+        bill_piggy = {r["bill_payment_id"]: r for r in con.execute(
+            "SELECT p.direction,p.amount,p.bill_payment_id,t.from_account_id,t.to_account_id,t.amount AS moved "
             "FROM piggy_bank_movements p LEFT JOIN account_transfers t ON t.piggy_movement_id=p.id "
             "AND t.user_id=p.user_id WHERE p.user_id=? AND p.bill_payment_id IS NOT NULL", (uid,))}
         rows = [dict(r) for r in con.execute(
@@ -228,8 +228,8 @@ def budget_ops(uid: int, mode: str) -> list[BudgetOp]:
             "AND date<=?",
             (uid, today.isoformat()))]
         credit_payments = [dict(r) for r in con.execute(
-            "SELECT p.from_account_id,p.amount,p.date,p.funding_envelope,p.transaction_id,p.created_at,"
-            "t.bill_planned_amount AS planned FROM account_transfers p "
+            "SELECT p.from_account_id AS account_id,p.amount,p.date AS tx_date,p.funding_envelope,"
+            "p.transaction_id,p.created_at,t.bill_planned_amount FROM account_transfers p "
             "LEFT JOIN transactions t ON t.id=p.transaction_id AND t.user_id=p.user_id "
             "WHERE p.user_id=? AND p.kind='credit_payment' AND p.date<=?", (uid, today.isoformat()))]
 
@@ -262,36 +262,33 @@ def budget_ops(uid: int, mode: str) -> list[BudgetOp]:
             if envelope is not None:
                 ops.append(BudgetOp(day, {envelope: -value}, {account_id: -value}, r["created_at"]))
 
+    for r in credit_payments:
+        envelope = r["funding_envelope"]
+        if envelope == "buffer" and r["transaction_id"] is not None:
+            bill_payments[r["transaction_id"]] = r
+        elif envelope in ("spending", "piggy", "reserve") and r["transaction_id"] is None:
+            day = date.fromisoformat(r["tx_date"])
+            value = cents(r["amount"])
+            ops.append(BudgetOp(day, {envelope: -value}, {int(r["account_id"]): -value}, r["created_at"]))
+
     put_aside = _irregular_put_aside(irregular_input, bill_payments) if mode == "irregular" else {}
     for payment_id, r in bill_payments.items():
         day = date.fromisoformat(r["tx_date"])
         paid = cents(r["amount"])
         planned = cents(r["bill_planned_amount"]) if r["bill_planned_amount"] is not None else paid
         released = put_aside.get(payment_id, planned) if mode == "irregular" else planned
-        remainder = remainders.get(payment_id)
-        to_piggy = cents(remainder["amount"]) if remainder else 0
+        movement = bill_piggy.get(payment_id)
+        to_piggy = 0
         physical = {int(r["account_id"]): -paid}
-        if remainder and remainder["from_account_id"] is not None:
-            moved = cents(remainder["moved"])
-            physical[int(remainder["from_account_id"])] = physical.get(int(remainder["from_account_id"]), 0) - moved
-            physical[int(remainder["to_account_id"])] = physical.get(int(remainder["to_account_id"]), 0) + moved
+        if movement:
+            to_piggy = cents(movement["amount"]) * (1 if movement["direction"] == "deposit" else -1)
+            if movement["from_account_id"] is not None:
+                source, target = int(movement["from_account_id"]), int(movement["to_account_id"])
+                moved = cents(movement["moved"])
+                physical[source] = physical.get(source, 0) - moved
+                physical[target] = physical.get(target, 0) + moved
         envelopes = {"buffer": -released, "spending": released - paid - to_piggy, "piggy": to_piggy}
         ops.append(BudgetOp(day, envelopes, physical, r["created_at"]))
-
-    for r in credit_payments:
-        envelope = r["funding_envelope"]
-        value = cents(r["amount"])
-        if envelope in ("spending", "piggy", "reserve") and r["transaction_id"] is None:
-            envelopes = {envelope: -value}
-        elif envelope == "buffer" and r["transaction_id"] is not None:
-            # The planned repayment: the buffer releases what it put aside,
-            # the difference belongs to the daily money (like any bill).
-            planned = cents(r["planned"]) if r["planned"] is not None else value
-            envelopes = {"buffer": -planned, "spending": planned - value}
-        else:
-            continue
-        ops.append(BudgetOp(date.fromisoformat(r["date"]), envelopes, {int(r["from_account_id"]): -value},
-                            r["created_at"]))
 
     if mode == "payroll":
         from . import engine
@@ -725,11 +722,10 @@ def link_reserve(con, uid: int, movement_id: int, *, kind: str, value: float, da
             _linked(con, uid, account_id, reserve, value, day, reserve=movement_id)
 
 
-def sync_bill_remainder(con, uid: int, payment_id: int) -> None:
-    """The remainder of a paid bill moved to the piggy bank: from the account
-    the bill was paid from to the piggy bank's account."""
+def sync_bill_piggy(con, uid: int, payment_id: int) -> None:
+    """Move the remainder or overrun between the payment and piggy accounts."""
     movement = con.execute(
-        "SELECT id,amount,movement_date FROM piggy_bank_movements WHERE user_id=? AND bill_payment_id=?",
+        "SELECT id,direction,amount,movement_date FROM piggy_bank_movements WHERE user_id=? AND bill_payment_id=?",
         (uid, payment_id),
     ).fetchone()
     if movement is None:
@@ -739,11 +735,15 @@ def sync_bill_remainder(con, uid: int, payment_id: int) -> None:
         return
     places, _ = placement(con, uid)
     paid_from = con.execute(
-        "SELECT account_id FROM transactions WHERE id=? AND user_id=?", (payment_id, uid)
+        "SELECT COALESCE(t.account_id,c.from_account_id) FROM transactions t "
+        "LEFT JOIN account_transfers c ON c.user_id=t.user_id AND c.transaction_id=t.id AND c.kind='credit_payment' "
+        "WHERE t.id=? AND t.user_id=?", (payment_id, uid),
     ).fetchone()
-    source = paid_from["account_id"] if paid_from and paid_from["account_id"] else places.get("buffer")
-    _linked(con, uid, source, places.get("piggy"), movement["amount"], movement["movement_date"],
-            piggy=movement["id"])
+    payment_account = paid_from[0] if paid_from and paid_from[0] else places.get("buffer")
+    source, target = payment_account, places.get("piggy")
+    if movement["direction"] == "withdraw":
+        source, target = target, source
+    _linked(con, uid, source, target, movement["amount"], movement["movement_date"], piggy=movement["id"])
 
 
 def sync_piggy_expense(con, uid: int, tx_id: int, funding: str | None, value: float, day: str, note: str) -> None:

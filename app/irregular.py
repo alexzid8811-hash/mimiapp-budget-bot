@@ -74,7 +74,7 @@ class Bill:
     title: str = ""
     paid_on: date | None = None
     actual: int = 0              # paid amount
-    to_piggy: int = 0            # remainder explicitly moved to the piggy bank
+    to_piggy: int = 0            # remainder deposited or overrun withdrawn (negative)
     payment_id: int | None = None
 
     @property
@@ -311,8 +311,8 @@ def replay(inp: IrregularInput) -> IrregularResult:
         for bill in sorted(payments.get(day, []), key=lambda b: (b.payment_id or 0, b.rule_id)):
             put_aside = fund.pop(bill.key, 0)
             paid.add(bill.key)
-            # Released money pays the bill; a remainder returns to free money
-            # (or to the piggy bank), an overpayment is paid from free money.
+            # Free money gets the difference after releasing the reserve and
+            # accounting for the bill's linked piggy-bank movement.
             difference = put_aside - bill.actual - bill.to_piggy
             free += difference
             if difference > 0:

@@ -184,6 +184,36 @@ test('paid bill can be edited from transaction history and its remainder sent to
   assert.deepEqual(JSON.parse(request.body), {amount:8000,remainder_destination:'piggy'});
 });
 
+test('bill overrun offers piggy funding and reopens with the saved source', async () => {
+  const {sandbox,get,requests,responses} = setup();
+  const bill = {
+    id: 3, title: 'Интернет', due_date: '2026-09-10', paid: true, payment_id: 17,
+    amount: 2000, planned_amount: 2000,
+  };
+  responses['/api/plan'] = [bill];
+  await get('refreshBtn').listeners.click();
+  sandbox.window.editBillPayment(17);
+  assert.equal(get('billOverrunOptions').hidden, true);
+  const input = get('billPaymentAmount');
+  input.value = '2 500,50';
+  input.listeners.input();
+  assert.equal(get('billOverrunOptions').hidden, false);
+  assert.equal(get('billRemainderOptions').hidden, true);
+  assert.match(get('billOverrunLabel').textContent, /500,50/);
+  assert.equal(get('billOverrunSource').value, 'budget');
+  get('billOverrunSource').value = 'piggy';
+  await get('billPaymentForm').listeners.submit({preventDefault(){}});
+  const request = requests.find(r => r.url === '/api/bill-payments/17');
+  assert.deepEqual(JSON.parse(request.body), {amount:2500.50,remainder_destination:'budget',overrun_source:'piggy'});
+
+  Object.assign(bill, {amount:2500.50,overrun_source:'piggy',overrun_from_piggy:500.50});
+  await get('refreshBtn').listeners.click();
+  assert.match(get('planList').innerHTML, /500,50[^<]*из копилки/);
+  sandbox.window.editBillPayment(17);
+  assert.equal(get('billOverrunOptions').hidden, false);
+  assert.equal(get('billOverrunSource').value, 'piggy');
+});
+
 test('piggy bank remains accessible through reserves tabs', () => {
   const html = fs.readFileSync(path.join(__dirname,'../app/static/index.html'),'utf8');
   const styles = fs.readFileSync(path.join(__dirname,'../app/static/styles.css'),'utf8');

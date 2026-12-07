@@ -574,6 +574,9 @@ def test_bill_remainder_to_the_piggy_bank_moves_between_cards(client):
     assert differences(client) == {"Карта 1": 0, "Карта 2": 0}
     ok(client.put(f"/api/bill-payments/{payment['id']}", json={"amount": 700, "remainder_destination": "piggy"}))
     assert [t["amount"] for t in linked(client)] == [300]
+    ok(client.put(f"/api/bill-payments/{payment['id']}", json={"amount": 1200, "overrun_source": "piggy"}))
+    assert [(t["from_account_id"], t["to_account_id"], t["amount"]) for t in linked(client)] == [(c2, c1, 200)]
+    assert differences(client) == {"Карта 1": 0, "Карта 2": 0}
     ok(client.put(f"/api/bill-payments/{payment['id']}", json={"amount": 700, "remainder_destination": "budget"}))
     assert linked(client) == []
     assert differences(client) == {"Карта 1": 0, "Карта 2": 0}
@@ -793,6 +796,22 @@ def test_repayment_validation(client):
     assert client.post(f"/api/accounts/{credit}/repay", json={"from_account_id": c1, "amount": 100, "funding": "reserve"}).status_code == 422
     # A plain transfer to a credit card is not a repayment.
     assert client.post("/api/accounts/transfers", json={"from_account_id": c1, "to_account_id": credit, "amount": 1}).status_code == 422
+
+
+def test_planned_credit_repayment_can_cover_its_overrun_from_piggy(client):
+    c1, c2 = two_cards(client, {"piggy": 1})
+    credit = by_title(ok(client.get("/api/accounts")), "Кредитка")["id"]
+    ok(client.post("/api/transactions", json={"type": "expense", "amount": 1000, "account_id": credit}))
+    snap = ok(client.post(f"/api/accounts/{credit}/schedule", json={}))
+    bill = by_title(snap, "Кредитка")["scheduled"]
+    ok(client.post("/api/transactions", json={"type": "expense", "amount": 200, "account_id": credit}))
+    payment = ok(client.post(f"/api/bills/{bill['bill_id']}/pay", json={"due_date": bill["due_date"]}))
+    before = ok(client.get("/api/cashflow"))["available_today"]
+    ok(client.put(f"/api/bill-payments/{payment['id']}", json={"amount": 1200, "overrun_source": "piggy"}))
+    assert ok(client.get("/api/cashflow"))["available_today"] == before
+    assert state(client)[1]["Кредитка"]["debt"] == 0
+    assert [(t["from_account_id"], t["to_account_id"], t["amount"]) for t in linked(client)] == [(c2, c1, 200)]
+    assert differences(client) == {"Карта 1": 0, "Карта 2": 0}
 
 
 def test_planned_repayment_is_a_bill_the_buffer_puts_aside(client, monkeypatch):

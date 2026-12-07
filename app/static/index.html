@@ -758,13 +758,22 @@
       <input id="billPaymentId" type="hidden" />
       <p id="billPaymentPlanned" class="muted"></p>
       <label>Оплачено фактически<input id="billPaymentAmount" data-money type="text" inputmode="decimal" autocomplete="off" required placeholder="0,00" /></label>
-      <label>Куда направить остаток
-        <select id="billRemainderDestination">
-          <option value="budget">В дневной бюджет</option>
-          <option value="piggy">В копилку</option>
-        </select>
-      </label>
-      <p class="muted">Если фактическая сумма меньше запланированной, разница вернётся в дневной бюджет или будет отложена в копилку.</p>
+      <div id="billRemainderOptions" hidden>
+        <label>Куда направить остаток
+          <select id="billRemainderDestination">
+            <option value="budget">В дневной бюджет</option>
+            <option value="piggy">В копилку</option>
+          </select>
+        </label>
+      </div>
+      <div id="billOverrunOptions" hidden>
+        <label><span id="billOverrunLabel">Откуда взять доплату</span>
+          <select id="billOverrunSource">
+            <option value="budget">Из дневного бюджета</option>
+            <option value="piggy">Из копилки</option>
+          </select>
+        </label>
+      </div>
       <button class="primary big" value="default">Сохранить</button>
     </form>
   </dialog>
@@ -772,9 +781,9 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/static/budget-date.js?v=20261020-daily-cap"></script>
   <script src="/static/money-input.js?v=20261020-daily-cap"></script>
-  <script src="/static/app.js?v=20261123-operations-limit"></script>
+  <script src="/static/app.js?v=bill-piggy-overrun"></script>
   <script src="/static/cashflow-ui.js?v=20261207-home-reserve-balances"></script>
-  <script src="/static/buffer-ui.js?v=20261120-delay-periods"></script>
+  <script src="/static/buffer-ui.js?v=bill-piggy-overrun"></script>
   <script src="/static/design-ui.js?v=20261120-delay-periods"></script>
   <script src="/static/backup.js?v=20260925-excel"></script>
   <script src="/static/analytics-ui.js?v=20261122-delay-carry"></script>

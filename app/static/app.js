@@ -210,6 +210,10 @@ function toggleTransactionWeek(weekStart) {
   renderTransactions();
 }
 
+function billCoverageCaption(payment) {
+  return Number(payment.overrun_from_piggy) > 0 ? ` · ${money(payment.overrun_from_piggy)} из копилки` : '';
+}
+
 function renderTransactionRow(t) {
   const isExpense = t.type === "expense";
   const title = t.bill_title || t.note || t.category_title || (isExpense ? "Расход" : "Доход");
@@ -219,7 +223,7 @@ function renderTransactionRow(t) {
   const source = !isExpense && t.income_source ? ` · ${escapeHtml(t.income_source)}` : '';
   const account = window.accountsUi?.accountLabel(t);
   const accountText = account ? ` · ${account}` : '';
-  return `<div class="list-row"><div class="row-main"><div class="emoji">${escapeHtml(t.category_emoji) || (isExpense ? '💳':'💰')}</div><div class="row-text"><div class="row-title">${escapeHtml(title)}</div><div class="row-sub">${fmtDate(t.tx_date)}${t.category_title ? ` · ${escapeHtml(t.category_title)}`:''}${source}${accountText}</div></div></div><div><div class="amount ${t.type}">${isExpense?'-':'+'}${money(t.amount)}</div><div class="actions">${editPayment}<button class="tiny danger" onclick="deleteTx(${t.id})">Удалить</button></div></div></div>`;
+  return `<div class="list-row"><div class="row-main"><div class="emoji">${escapeHtml(t.category_emoji) || (isExpense ? '💳':'💰')}</div><div class="row-text"><div class="row-title">${escapeHtml(title)}</div><div class="row-sub">${fmtDate(t.tx_date)}${t.category_title ? ` · ${escapeHtml(t.category_title)}`:''}${source}${accountText}${billCoverageCaption(t)}</div></div></div><div><div class="amount ${t.type}">${isExpense?'-':'+'}${money(t.amount)}</div><div class="actions">${editPayment}<button class="tiny danger" onclick="deleteTx(${t.id})">Удалить</button></div></div></div>`;
 }
 
 // Transfers between the card and the piggy bank change the day's money, so
@@ -355,9 +359,8 @@ function renderPlan() {
   if (!plan.length) { el.innerHTML = `<div class="empty">${isIrregular() ? "В этом месяце" : "В этом периоде"} обязательных платежей нет.</div>`; return; }
   el.innerHTML = plan.map(p => {
     const planned = Number(p.planned_amount ?? p.amount);
-    const paidCaption = Number(p.amount) === planned
-      ? 'оплачено'
-      : `оплачено из ${money(planned)}`;
+    const paidCaption = Number(p.amount) > planned ? `оплачено · план ${money(planned)}`
+      : Number(p.amount) < planned ? `оплачено из ${money(planned)}` : 'оплачено';
     const remainderCaption = Number(p.remainder_amount || 0) > 0
       ? ` · ${money(p.remainder_amount)} в копилке`
       : '';
@@ -367,7 +370,7 @@ function renderPlan() {
       : `<div class="bill-payment-action"><button class="tiny" onclick="payBill(${p.id},'${p.due_date}')">Отметить оплату</button></div>`;
     // In the irregular mode an unpaid bill shows the money put aside for it.
     const overdue = !p.paid && p.reserved === undefined && (p.debt || p.due_date < todayISO());
-    const meta = p.paid ? `${paidCaption}${remainderCaption}`
+    const meta = p.paid ? `${paidCaption}${remainderCaption}${billCoverageCaption(p)}`
       : overdue ? `${p.debt ? "долг" : "просрочен"} · деньги ждут в буфере`
       : p.reserved === undefined ? "уже учтено в бюджете"
       : Number(p.missing) > 0 ? `отложено ${money(p.reserved)}, не хватает ${money(p.missing)}` : `отложено ${money(p.reserved)}`;
@@ -853,6 +856,22 @@ $("incomeTxForm").addEventListener("submit", async (e) => {
 
 window.deleteTx = async (id) => { if (!confirm("Удалить операцию?")) return; try { await api(`/api/transactions/${id}`, {method:"DELETE"}); await loadAll(); } catch(e) { toast(e.message); } };
 window.payBill = async (id, due) => { try { await api(`/api/bills/${id}/pay`, {method:"POST", body:JSON.stringify({due_date:due})}); toast("Отмечено оплачено"); await loadAll(); } catch(e){ toast(e.message); } };
+
+function billPaymentDifference() {
+  const input = $("billPaymentAmount");
+  return toKopecks(input.value) - toKopecks(input.dataset.planned);
+}
+
+function renderBillPaymentOptions() {
+  const hasAmount = String($("billPaymentAmount").value).trim() !== "";
+  const difference = billPaymentDifference();
+  $("billRemainderOptions").hidden = !hasAmount || difference >= 0;
+  $("billOverrunOptions").hidden = !hasAmount || difference <= 0;
+  if (difference > 0) $("billOverrunLabel").textContent = `Откуда взять доплату ${money(difference / 100)}`;
+}
+
+$("billPaymentAmount").addEventListener("input", renderBillPaymentOptions);
+
 window.editBillPayment = paymentId => {
   const payment = state.plan.find(item => item.payment_id === paymentId)
     || state.transactions.find(item => item.id === paymentId && item.bill_rule_id);
@@ -860,8 +879,11 @@ window.editBillPayment = paymentId => {
   $("billPaymentId").value = paymentId;
   $("billPaymentAmount").value = payment.amount;
   $("billRemainderDestination").value = payment.remainder_destination || "budget";
+  $("billOverrunSource").value = payment.overrun_source || "budget";
   const planned = payment.planned_amount ?? payment.bill_planned_amount ?? payment.amount;
+  $("billPaymentAmount").dataset.planned = planned;
   $("billPaymentPlanned").textContent = `Запланировано: ${money(planned)}`;
+  renderBillPaymentOptions();
   $("billPaymentDialog").showModal();
 };
 
@@ -872,8 +894,9 @@ $("billPaymentForm").addEventListener("submit", async (e) => {
     await api(`/api/bill-payments/${paymentId}`, {
       method: "PUT",
       body: JSON.stringify({
-        amount: window.ruMoneyInput?.parseMoney($("billPaymentAmount").value) ?? Number($("billPaymentAmount").value),
+        amount: moneyValue("billPaymentAmount"),
         remainder_destination: $("billRemainderDestination").value,
+        ...(billPaymentDifference() > 0 && { overrun_source: $("billOverrunSource").value }),
       }),
     });
     $("billPaymentDialog").close();

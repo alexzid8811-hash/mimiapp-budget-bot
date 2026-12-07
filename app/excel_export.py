@@ -71,9 +71,9 @@ def _piggy_title(row: dict) -> str:
         return "На карту · дни задержки"
     if purpose in ("payday_delay_return", "payday_delay_edit_return", "payday_delay_repayment"):
         return "В копилку · возврат при задержке"
+    if row.get("bill_payment_id"):
+        return "Остаток обязательного платежа" if row["direction"] == "deposit" else "Доплата по обязательному платежу"
     if row["direction"] == "deposit":
-        if row.get("bill_payment_id"):
-            return "Остаток обязательного платежа"
         if row.get("income_transaction_id"):
             return "Доход в копилку"
         if row.get("purpose") == "from_buffer":
