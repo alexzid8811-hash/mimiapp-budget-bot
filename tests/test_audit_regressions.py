@@ -1,7 +1,7 @@
 import asyncio
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from fastapi import HTTPException
@@ -924,6 +924,48 @@ def test_entering_amount_of_a_payday_that_came_confirms_it(client, monkeypatch):
     after = cashflow_snapshot(1)
     assert after['payday_waiting'] is None
     assert advance_row(after)['income_confirmed'] is True
+
+
+@pytest.mark.parametrize("payday,payout", [(date(2026, 9, 22), 20000), (date(2026, 10, 7), 10000)])
+def test_home_reserves_wait_for_payday_confirmation(client, monkeypatch, payday, payout):
+    with connect() as con:
+        con.execute("UPDATE income_rules SET amount=20000 WHERE user_id=1 AND kind='advance'")
+    if payday.month == 10:
+        monkeypatch.setattr(clock, "today", lambda: date(2026, 9, 22))
+        assert client.put("/api/cashflow/income-overrides/2026-09-23", json={
+            "amount": 20000, "confirmed": True,
+        }).is_success
+    bill = client.post("/api/bill-rules", json={
+        "title": "Интернет", "amount": 5000, "day_of_month": payday.day, "once_date": payday.isoformat(),
+    })
+    assert bill.is_success, bill.text
+    before_payday = payday - timedelta(days=1)
+    next_day = payday + timedelta(days=1)
+    monkeypatch.setattr(clock, "today", lambda: before_payday)
+    before = cashflow_snapshot(1)
+    for day in (payday, next_day):
+        monkeypatch.setattr(clock, "today", lambda: day)
+        pending = cashflow_snapshot(1)
+        assert pending["payday_waiting"] == payday.isoformat()
+        assert pending["home_buffer_balance"] == before["buffer_balance"]
+        assert pending["piggy_bank_balance"] == before["piggy_bank_balance"]
+        assert pending["buffer_balance"] == before["buffer_balance"] - 5000
+        assert client.get("/api/dashboard").json()["reserve"]["balance"] == pending["home_buffer_balance"]
+
+    assert client.post("/api/piggy-bank/deposit", json={"amount": 100}).is_success
+    still_pending = cashflow_snapshot(1)
+    assert still_pending["piggy_bank_balance"] == before["piggy_bank_balance"] + 100
+    assert still_pending["home_buffer_balance"] == before["buffer_balance"]
+
+    assert client.post(f"/api/bills/{bill.json()['id']}/pay", json={"due_date": payday.isoformat()}).is_success
+    assert cashflow_snapshot(1)["home_buffer_balance"] == before["buffer_balance"] - 5000
+
+    assert client.put(f"/api/cashflow/income-overrides/{next_day}", json={
+        "amount": payout, "confirmed": True,
+    }).is_success
+    after = cashflow_snapshot(1)
+    assert after["payday_waiting"] is None
+    assert after["home_buffer_balance"] == after["buffer_balance"]
 
 
 def test_plan_lists_closed_periods_and_explains_daily_amount(client, monkeypatch):

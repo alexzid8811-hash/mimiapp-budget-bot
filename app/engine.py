@@ -672,6 +672,7 @@ def compute(uid: int, *, force_enabled: bool = False) -> dict:
     # limit) stay as they were until the user presses «Получил ✓».
     pending_delays = [day for day, row in extras["delays"].items() if row["received_on"] is None]
     delayed_payday = min(pending_delays, default=None)
+    waiting = delayed_payday or extras["waiting"]
     covered_until = max(payday_delays.covered_days(extras["delays"][delayed_payday]), default=None) if delayed_payday else None
     if extras["waiting"] or today in extras["vacation_forecast"] or pending_delays:
         actual_inp, actual = _actual_run(inp, extras)
@@ -709,6 +710,12 @@ def compute(uid: int, *, force_enabled: bool = False) -> dict:
     )
     buffer_now = actual.buffer_end[today]
     reserved = extras["reserved"]
+    # The home tiles show the money still on hand while a payout is pending.
+    # Keep new unpaid reservations out of that display. The ledger continues
+    # to reserve them for spending decisions; paid bills still reduce cash.
+    home_buffer = buffer_now + sum(
+        value for due, value in extras["unpaid"].items() if waiting and waiting <= due <= today
+    )
     daily_cap, cap_to_piggy = cap_rule(inp.caps, today)
     # Spare money is offered only together with the daily maximum, and is
     # measured on the actual balances (without an unconfirmed payday).
@@ -928,8 +935,7 @@ def compute(uid: int, *, force_enabled: bool = False) -> dict:
         "today": today.isoformat(),
         "start_date": start.isoformat(),
         "horizon_end": inp.horizon.isoformat(),
-        "payday_waiting": (delayed_payday.isoformat() if delayed_payday else
-                          extras["waiting"].isoformat() if extras["waiting"] else None),
+        "payday_waiting": waiting.isoformat() if waiting else None,
         "payday_delay": {
             "payday": delayed_payday.isoformat(),
             "covered_until": covered_until.isoformat() if covered_until else None,
@@ -960,6 +966,7 @@ def compute(uid: int, *, force_enabled: bool = False) -> dict:
         "overspend": amount(actual.overspend),
         "tomorrow_limit": amount(actual.tomorrow_limit),
         "buffer_balance": amount(buffer_now),
+        "home_buffer_balance": amount(home_buffer),
         "daily_cap": amount(daily_cap) if daily_cap is not None else None,
         # Left in the buffer by the daily maximum for the current card period.
         "daily_cap_to": "piggy" if cap_to_piggy else "buffer",
