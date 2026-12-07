@@ -247,6 +247,25 @@ def test_daily_cap_trims_money_left_from_the_previous_period():
     assert plain.today_limit > cap
 
 
+@pytest.mark.parametrize("to_piggy", [False, True])
+@pytest.mark.parametrize("delayed", [False, True])
+def test_unconfirmed_period_start_does_not_trim_card_leftovers(to_piggy, delayed):
+    payday = D(2026, 9, 22)
+    tomorrow = payday + timedelta(days=1)
+    inp = ten_days_with_1000(
+        today=tomorrow,
+        caps=[(D(2026, 9, 13), 50 * RUB, to_piggy)],
+        card_in={payday: 1000 * RUB},
+        unconfirmed_payday=None if delayed else payday,
+        delayed_funding={payday: None} if delayed else {},
+    )
+    before = run_ledger(replace(inp, today=payday))
+    after = run_ledger(inp)
+    assert after.card_end_today == before.card_end_today == 1500 * RUB
+    assert after.buffer_end[tomorrow] == before.buffer_end[payday]
+    assert tomorrow not in after.cap_to_piggy
+
+
 def test_daily_cap_lowered_mid_period_returns_the_rest_of_the_card():
     spent = {D(2026, 9, d): 100 * RUB for d in range(13, 18)}
     inp = ten_days_with_1000(today=D(2026, 9, 18), card_out=spent)

@@ -95,13 +95,14 @@
     setText("mandatory", formatMoney(flow.mandatory_period));
     setText("reserveBalance", formatMoney(flow.buffer_balance));
 
+    const bufferBalance = Number(flow.home_buffer_balance ?? flow.buffer_balance ?? 0);
     const piggyBalance = Number(flow.piggy_bank_balance || 0);
     // The physical card holds only the spending money for this period.
     // Buffer and piggy-bank money are kept on a separate account.
     setText("cardCash", formatMoney(flow.remaining_period));
-    setText("cardBuffer", formatMoney(flow.buffer_balance));
+    setText("cardBuffer", formatMoney(bufferBalance));
     setText("cardPiggy", formatMoney(piggyBalance));
-    setText("cardReservesTotal", formatMoney(Number(flow.buffer_balance || 0) + piggyBalance));
+    setText("cardReservesTotal", formatMoney(bufferBalance + piggyBalance));
 
     let reason = flow.reason || "";
     if (Number(flow.reserved_mandatory || 0) > 0) {

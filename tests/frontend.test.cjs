@@ -65,6 +65,18 @@ test('refresh renders the safe calculation and buffer, without changing algorith
   assert.match(get('dailyAvailable').textContent,/5,25/);
 });
 
+test('home reserve tiles use the balance held while payroll is pending', async () => {
+  const {get, responses} = setup();
+  Object.assign(responses['/api/cashflow'], {
+    payday_waiting: '2026-09-22', buffer_balance: -40, home_buffer_balance: 20, piggy_bank_balance: 30,
+  });
+  await get('refreshBtn').listeners.click();
+  assert.match(get('cardBuffer').textContent, /20,00/);
+  assert.match(get('cardPiggy').textContent, /30,00/);
+  assert.match(get('cardReservesTotal').textContent, /50,00/);
+  assert.match(get('reserveBalance').textContent, /-40,00/);
+});
+
 test('paid bill card keeps title, amount and paid total in horizontal rows', () => {
   const {sandbox,get} = setup();
   vm.runInContext(`state.plan=[{

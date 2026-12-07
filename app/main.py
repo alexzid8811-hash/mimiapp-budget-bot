@@ -271,7 +271,7 @@ def dashboard(user: TelegramUser = Depends(current_user)) -> dict:
         "overspend": flow["overspend"],
         "tomorrow_limit": flow["tomorrow_limit"],
         "reserve": {
-            "balance": flow["buffer_balance"],
+            "balance": flow["home_buffer_balance"],
             "auto_movement": 0,
             "future_target": max([row["buffer"] for row in flow["periods"]] or [0]),
             "reason": flow["reason"],

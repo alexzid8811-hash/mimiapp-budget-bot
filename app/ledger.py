@@ -472,7 +472,11 @@ def run_ledger(inp: LedgerInput) -> LedgerResult:
                 card += allocations[active.start]
             trim = 0
             cap, to_piggy = cap_rule(inp.caps, day)
-            if (day == active.start or day in cap_days or received_late) and cap is not None:
+            # A change in the calendar alone must not move card leftovers
+            # into either reserve before the next payout is received.
+            funded_period_start = (day == active.start and active.funded_on != inp.unconfirmed_payday
+                                   and inp.delayed_funding.get(active.funded_on, active.funded_on) is not None)
+            if (funded_period_start or day in cap_days or received_late) and cap is not None:
                 trim = max(0, card - cap * ((active.end - day).days + 1))
             topup = inp.cap_topups.get(day, 0)
             card += topup - trim
