@@ -446,7 +446,13 @@ def validate_backup(payload):
         if payment is None or payment['bill_rule_id'] is None or payment['type'] != 'expense':
             raise ValueError('Не найден оплаченный обязательный платёж для копилки')
         if payment_id in linked_payments:
-            raise ValueError('Повторяющаяся связь остатка платежа с копилкой')
+            raise ValueError('Повторяющаяся связь обязательного платежа с копилкой')
+        if row['direction'] == 'withdraw':
+            planned = payment['bill_planned_amount']
+            if (planned is None or row['source'] != 'daily_budget' or row['movement_date'] != payment['tx_date']
+                    or cents(row['amount']) != cents(payment['amount']) - cents(planned)
+                    or any(row.get(key) for key in ('purpose', 'income_transaction_id', 'expense_transaction_id'))):
+                raise ValueError('Снятие из копилки не соответствует доплате по обязательному платежу')
         linked_payments.add(payment_id)
     linked_expenses = set()
     for row in data['emergency_reserve_movements']:

@@ -234,6 +234,13 @@ def test_bill_paid_more_and_less_than_put_aside(client):
     assert client.put(f"/api/bill-payments/{paid['id']}", json={"amount": 1300}).status_code == 200
     flow = client.get("/api/irregular").json()
     assert flow["free_balance"] == 10700 and flow["spent_today"] == 300
+    assert client.post("/api/piggy-bank/deposit", json={"amount": 500}).status_code == 200
+    assert client.put(f"/api/bill-payments/{paid['id']}", json={
+        "amount": 1300, "overrun_source": "piggy"}).status_code == 200
+    flow = client.get("/api/irregular").json()
+    assert (flow["free_balance"], flow["spent_today"], flow["piggy_bank_balance"]) == (11000, 0, 200)
+    bill = next(row for row in client.get("/api/plan").json() if row["payment_id"] == paid["id"])
+    assert (bill["overrun_source"], bill["overrun_from_piggy"]) == ("piggy", 300)
     # Paid less: the remainder returns to free money ...
     assert client.put(f"/api/bill-payments/{paid['id']}", json={"amount": 800}).status_code == 200
     assert client.get("/api/irregular").json()["free_balance"] == 11200
@@ -241,7 +248,7 @@ def test_bill_paid_more_and_less_than_put_aside(client):
     assert client.put(f"/api/bill-payments/{paid['id']}", json={
         "amount": 800, "remainder_destination": "piggy"}).status_code == 200
     flow = client.get("/api/irregular").json()
-    assert flow["free_balance"] == 11000 and flow["piggy_bank_balance"] == 200
+    assert flow["free_balance"] == 11000 and flow["piggy_bank_balance"] == 700
 
 
 def test_small_income_warns_about_bills(client):

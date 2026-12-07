@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
-from . import clock, planning, vacation_funds
+from . import clock, piggy_goals, planning, vacation_funds
 from .validation import APIModel, DatedConditionsIn
 from .savings import check_piggy_history, protected_cents
 from .money import amount as money_amount, cents
@@ -86,6 +86,7 @@ class BillPaymentIn(APIModel):
 class BillPaymentEditIn(APIModel):
     amount: float = Field(ge=0)
     remainder_destination: Literal["budget", "piggy"] = "budget"
+    overrun_source: Literal["budget", "piggy"] | None = None
 
 
 class SettingsIn(APIModel):
@@ -297,9 +298,12 @@ def transactions(
         params = (since.isoformat(), uid, limit)
     return rows(
         "SELECT t.*, c.title AS category_title, c.emoji AS category_emoji, b.title AS bill_title, "
-        "p.amount AS remainder_amount, a.title AS account_title, a.emoji AS account_emoji, "
+        "CASE WHEN p.direction='deposit' THEN p.amount END AS remainder_amount, "
+        "CASE WHEN p.direction='withdraw' THEN p.amount ELSE 0 END AS overrun_from_piggy, "
+        "a.title AS account_title, a.emoji AS account_emoji, "
         "a.archived AS account_archived, "
-        "CASE WHEN p.id IS NULL THEN 'budget' ELSE 'piggy' END AS remainder_destination "
+        "CASE WHEN p.direction='deposit' THEN 'piggy' ELSE 'budget' END AS remainder_destination, "
+        "CASE WHEN p.direction='withdraw' THEN 'piggy' ELSE 'budget' END AS overrun_source "
         "FROM transactions t LEFT JOIN categories c ON c.id=t.category_id AND c.user_id=t.user_id "
         "LEFT JOIN bill_rules b ON b.id=t.bill_rule_id AND b.user_id=t.user_id "
         "LEFT JOIN piggy_bank_movements p ON p.user_id=t.user_id AND p.bill_payment_id=t.id "
@@ -562,8 +566,22 @@ def edit_bill_payment(
 
             planned_cents = cents(planned)
             actual_cents = cents(payload.amount)
-            saved_cents = max(0, planned_cents - actual_cents) if payload.remainder_destination == "piggy" else 0
-            saved_amount = money_amount(saved_cents)
+            difference = planned_cents - actual_cents
+            existing = con.execute(
+                "SELECT id,direction,amount FROM piggy_bank_movements WHERE user_id=? AND bill_payment_id=?",
+                (uid, payment_id),
+            ).fetchone()
+            previous_source = "piggy" if existing and existing["direction"] == "withdraw" else "budget"
+            overrun_source = payload.overrun_source or previous_source
+            saved_cents = max(0, difference) if payload.remainder_destination == "piggy" else 0
+            withdrawn_cents = max(0, -difference) if overrun_source == "piggy" else 0
+            if withdrawn_cents:
+                change = withdrawn_cents
+                if existing:
+                    previous_amount = cents(existing["amount"])
+                    change += previous_amount if existing["direction"] == "deposit" else -previous_amount
+                if change > 0 and change > piggy_goals.unassigned_cents(con, uid):
+                    raise HTTPException(422, "В копилке недостаточно свободных денег для доплаты")
 
             con.execute(
                 "UPDATE transactions SET amount=?,bill_planned_amount=? WHERE id=? AND user_id=?",
@@ -574,40 +592,43 @@ def edit_bill_payment(
                 "UPDATE account_transfers SET amount=? WHERE user_id=? AND transaction_id=? AND kind='credit_payment'",
                 (money_amount(actual_cents), uid, payment_id),
             )
-            existing = con.execute(
-                "SELECT id FROM piggy_bank_movements WHERE user_id=? AND bill_payment_id=?",
-                (uid, payment_id),
-            ).fetchone()
-            if saved_cents:
-                movement_date = str(payment["tx_date"])
-                note = f"Остаток от обязательного платежа: {payment['note']}"[:160]
+            if saved_cents or withdrawn_cents:
+                direction = "withdraw" if withdrawn_cents else "deposit"
+                movement_amount = money_amount(saved_cents or withdrawn_cents)
+                title = "Доплата по обязательному платежу" if withdrawn_cents else "Остаток от обязательного платежа"
+                note = f"{title}: {payment['note']}"[:160]
                 if existing:
                     con.execute(
-                        "UPDATE piggy_bank_movements SET amount=?,movement_date=?,note=?,source='daily_budget' WHERE id=?",
-                        (saved_amount, movement_date, note, existing["id"]),
+                        "UPDATE piggy_bank_movements SET direction=?,amount=?,movement_date=?,note=?,source='daily_budget' "
+                        "WHERE id=?",
+                        (direction, movement_amount, payment["tx_date"], note, existing["id"]),
                     )
                 else:
                     con.execute(
                         "INSERT INTO piggy_bank_movements"
-                        "(user_id,direction,amount,movement_date,note,source,bill_payment_id) VALUES(?, 'deposit', ?, ?, ?, 'daily_budget', ?)",
-                        (uid, saved_amount, movement_date, note, payment_id),
+                        "(user_id,direction,amount,movement_date,note,source,bill_payment_id) "
+                        "VALUES(?, ?, ?, ?, ?, 'daily_budget', ?)",
+                        (uid, direction, movement_amount, payment["tx_date"], note, payment_id),
                     )
             elif existing:
                 con.execute("DELETE FROM piggy_bank_movements WHERE id=?", (existing["id"],))
             from . import accounts_engine  # local import: optional feature
 
-            accounts_engine.sync_bill_remainder(con, uid, payment_id)
+            accounts_engine.sync_bill_piggy(con, uid, payment_id)
 
             check_piggy_history(con, uid, protected)
+            updated = dict(con.execute("SELECT * FROM transactions WHERE id=? AND user_id=?", (payment_id, uid)).fetchone())
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
     invalidate_current_auto_reserve(uid)
     return {
-        "payment": one("SELECT * FROM transactions WHERE id=? AND user_id=?", (payment_id, uid)),
+        "payment": updated,
         "planned_amount": money_amount(planned_cents),
-        "remainder_destination": payload.remainder_destination if saved_cents else "budget",
-        "remainder_amount": saved_amount,
+        "remainder_destination": "piggy" if saved_cents else "budget",
+        "remainder_amount": money_amount(saved_cents),
+        "overrun_source": "piggy" if withdrawn_cents else "budget",
+        "overrun_from_piggy": money_amount(withdrawn_cents),
     }
 
 

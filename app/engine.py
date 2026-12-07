@@ -213,7 +213,8 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
             _add(deferred_vacation, day, -cents(row["amount"]))
         for row in con.execute(
             "SELECT t.amount,t.tx_date,t.bill_due_date,t.bill_planned_amount,"
-            "COALESCE(p.amount,0) AS to_piggy FROM transactions t "
+            "COALESCE(CASE WHEN p.direction='withdraw' THEN -p.amount ELSE p.amount END,0) AS to_piggy "
+            "FROM transactions t "
             "LEFT JOIN piggy_bank_movements p ON p.user_id=t.user_id AND p.bill_payment_id=t.id "
             "WHERE t.user_id=? AND t.type='expense' AND t.bill_rule_id IS NOT NULL "
             "AND t.tx_date BETWEEN ? AND ?",
@@ -223,10 +224,8 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
             due = date.fromisoformat(row["bill_due_date"]) if row["bill_due_date"] else paid_on
             actual = cents(row["amount"])
             planned = cents(row["bill_planned_amount"]) if row["bill_planned_amount"] is not None else actual
-            # The buffer releases exactly the reserved amount.  The difference
-            # belongs to the card: a remainder returns to the daily budget (or
-            # to the piggy bank by the user's choice), an overpayment is paid
-            # from the card and never from the buffer.
+            # The buffer releases the planned amount. The card gets the net
+            # difference after the bill's deposit or withdrawal from the piggy bank.
             _add(bills_out, max(start, min(due, paid_on)), planned)
             difference = planned - actual - cents(row["to_piggy"])
             if difference > 0:

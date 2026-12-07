@@ -152,7 +152,8 @@ def _bills(con, uid: int, start: date, today: date, rules: IrregularSettings) ->
     # (paid in advance: the occurrence must not be put aside for again).
     for r in con.execute(
         "SELECT t.id,t.bill_rule_id,t.bill_due_date,t.tx_date,t.amount,t.bill_planned_amount,t.note,"
-        "COALESCE(p.amount,0) AS to_piggy FROM transactions t "
+        "COALESCE(CASE WHEN p.direction='withdraw' THEN -p.amount ELSE p.amount END,0) AS to_piggy "
+        "FROM transactions t "
         "LEFT JOIN piggy_bank_movements p ON p.user_id=t.user_id AND p.bill_payment_id=t.id "
         "WHERE t.user_id=? AND t.type='expense' AND t.bill_rule_id IS NOT NULL "
         "AND t.tx_date<=? AND (t.tx_date>=? OR t.bill_due_date>=?)",
@@ -298,6 +299,10 @@ def _bill_rows(inp: IrregularInput, result: IrregularResult) -> list[dict]:
             "missing": amount(max(0, bill.amount - reserved)) if bill.paid_on is None else 0.0,
             "paid": bill.paid_on is not None, "payment_id": bill.payment_id,
             "paid_amount": amount(bill.actual) if bill.paid_on else None,
+            "remainder_destination": "piggy" if bill.to_piggy > 0 else "budget",
+            "remainder_amount": amount(max(0, bill.to_piggy)),
+            "overrun_source": "piggy" if bill.to_piggy < 0 else "budget",
+            "overrun_from_piggy": amount(max(0, -bill.to_piggy)),
         })
     return rows
 
