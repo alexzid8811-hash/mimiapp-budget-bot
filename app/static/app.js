@@ -170,6 +170,7 @@ function renderDashboard() {
   $("cardCash").textContent = money(d.remaining);
   $("cardBuffer").textContent = money(d.reserve.balance);
   $("cardPiggy").textContent = "—";
+  window.resetHomePiggyBreakdown?.();
   $("cardReservesTotal").textContent = money(d.reserve.balance);
   $("reserveReason").textContent = d.reserve.reason;
   const pct = d.period_budget > 0 ? Math.min(100, Math.max(0, d.spent / d.period_budget * 100)) : 0;

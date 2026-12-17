@@ -915,6 +915,35 @@ body.mode-irregular .toast{bottom:calc(128px + env(safe-area-inset-bottom))}
 /* Подпись плитки переносится, а не обрезается многоточием. */
 .hero-card .mtile small{font-size:12px;white-space:normal;text-wrap:balance}
 
+/* Home only: the reserve tiles share equal, content-driven row heights. */
+.hero-card .mtile-wide-stack{grid-column:1/-1;display:grid;grid-template-rows:repeat(2,minmax(0,1fr));gap:8px;min-width:0;container-type:inline-size}
+.hero-card .mtile.mtile-wide{display:grid;grid-template-columns:44px minmax(0,1fr);grid-template-areas:"icon main" "icon meta";grid-template-rows:auto 1fr;column-gap:9px;row-gap:4px;padding:10px 12px;text-align:left;min-height:84px;align-items:start}
+.mtile-wide-icon{grid-area:icon;align-self:stretch;display:flex;align-items:center;justify-content:flex-start;border-inline-end:1px solid var(--line);color:var(--kind-piggy)}
+.mtile-icon-box{display:grid;place-items:center;width:34px;height:34px;border-radius:10px;background:color-mix(in srgb,currentColor 13%,transparent)}
+.mtile-icon-box svg{width:24px;height:24px;flex:none}
+.mtile-sum .mtile-wide-icon{color:var(--accent)}
+.mtile-wide-main{grid-area:main;min-width:0}
+.hero-card .mtile-wide-main>span{justify-content:flex-start}
+.hero-card .mtile-wide-main>strong{font-size:21px;line-height:1.2;font-weight:750;white-space:normal;overflow-wrap:anywhere;overflow:visible;text-overflow:clip}
+.mtile-wide-meta{grid-area:meta;min-width:0;align-self:start;color:var(--muted);font-size:11px;line-height:1.35}
+.mtile-breakdown{display:flex;align-items:baseline;gap:4px;flex-wrap:wrap}
+.hero-card .mtile-breakdown>span{display:inline-flex;justify-content:flex-start;align-items:baseline;gap:3px;font-size:inherit;font-weight:400;white-space:nowrap;max-width:100%}
+.mtile-breakdown b,.mtile-extra b{color:var(--text);font-weight:700}
+.mtile-breakdown b.mtile-free{color:var(--kind-piggy)}
+.mtile-breakdown-divider{width:1px;height:12px;background:var(--line);align-self:center;flex:none}
+.mtile-extra{margin-top:3px;overflow-wrap:anywhere}
+.mtile-deficit,.mtile-deficit b{color:var(--expense)}
+.hero-card .mtile-wide-meta>small{font-size:11px;text-wrap:initial}
+@container (max-width: 325px){
+  /* Give the single-line breakdown the full tile width on compact phones. */
+  .hero-card .mtile.mtile-wide{grid-template-areas:"icon main" "meta meta";grid-template-columns:44px minmax(0,1fr);row-gap:5px}
+  .mtile-wide-icon{min-height:36px}
+}
+@container (min-width: 326px){
+  .mtile-breakdown{gap:5px}
+  .mtile-wide-meta{font-size:clamp(10px,3.05cqi,12px)}
+}
+
 /* Быстрые действия: «Расход» — главная кнопка */
 .quick-actions{gap:8px;margin:0 0 8px}
 .qa{min-height:48px;border-radius:16px;font-size:14px}

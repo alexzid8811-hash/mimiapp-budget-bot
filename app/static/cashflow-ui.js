@@ -81,7 +81,45 @@
     }
   }
 
+  // Preserve the cashflow home balance; never mix it with a different
+  // piggy-bank snapshot. Only the breakdown is read from the piggy-bank API.
+  let homePiggyCents = null;
+  const asCents = value => typeof value === "number" && Number.isFinite(value)
+    && Number.isSafeInteger(Math.round(value * 100)) ? Math.round(value * 100) : null;
+
+  function renderHomePiggyBreakdown(piggy) {
+    const set = (id, value) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value == null ? "—" : formatMoney(value / 100);
+    };
+    const show = (id, visible) => document.getElementById(id)?.classList.toggle("hidden", !visible);
+    const balance = asCents(piggy?.balance);
+    const free = asCents(piggy?.unassigned);
+    const goals = asCents(piggy?.goals_saved);
+    const shortfall = asCents(piggy?.goals_shortfall ?? 0);
+    const rows = piggy?.vacation_reserves ?? [];
+    const amounts = Array.isArray(rows) ? rows.map(row => asCents(row?.reserved)) : [null];
+    const vacation = amounts.every(n => n !== null && n >= 0)
+      ? amounts.reduce((sum, n) => sum + n, 0) : null;
+    const valid = homePiggyCents !== null && balance === homePiggyCents
+      && [free, goals, shortfall, vacation].every(n => n !== null && n >= 0)
+      && free + goals + vacation - shortfall === balance;
+    set("cardPiggyFree", valid ? free : null);
+    set("cardPiggyGoals", valid ? goals : null);
+    set("cardPiggyVacation", valid ? vacation : null);
+    set("cardPiggyShortfall", valid ? shortfall : null);
+    show("cardPiggyVacationRow", valid && vacation > 0);
+    show("cardPiggyShortfallRow", valid && shortfall > 0);
+  }
+
+  window.renderHomePiggyBreakdown = renderHomePiggyBreakdown;
+  window.resetHomePiggyBreakdown = () => {
+    homePiggyCents = null;
+    renderHomePiggyBreakdown(null);
+  };
+
   function applyCashflow(flow) {
+    window.resetHomePiggyBreakdown();
     if (!flow?.enabled) return;
 
     const setText = (id, value) => {
@@ -97,6 +135,7 @@
 
     const bufferBalance = Number(flow.home_buffer_balance ?? flow.buffer_balance ?? 0);
     const piggyBalance = Number(flow.piggy_bank_balance || 0);
+    homePiggyCents = asCents(flow.piggy_bank_balance);
     // The physical card holds only the spending money for this period.
     // Buffer and piggy-bank money are kept on a separate account.
     setText("cardCash", formatMoney(flow.remaining_period));

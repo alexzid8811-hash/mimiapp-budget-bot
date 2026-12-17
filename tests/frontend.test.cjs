@@ -77,6 +77,83 @@ test('home reserve tiles use the balance held while payroll is pending', async (
   assert.match(get('reserveBalance').textContent, /-40,00/);
 });
 
+
+test('home wide reserve tiles use the API breakdown, never add goals twice', async () => {
+  const {get,responses,requests}=setup();
+  Object.assign(responses['/api/cashflow'], {home_buffer_balance:60739,piggy_bank_balance:27716.14});
+  responses['/api/piggy-bank']={balance:27716.14,unassigned:17716.14,goals_saved:10000,goals_shortfall:0,vacation_reserves:[],movements:[]};
+  await get('refreshBtn').listeners.click();
+  assert.match(get('cardPiggy').textContent,/27\s716,14/);
+  assert.match(get('cardPiggyFree').textContent,/17\s716,14/);
+  assert.match(get('cardPiggyGoals').textContent,/10\s000,00/);
+  assert.match(get('cardReservesTotal').textContent,/88\s455,14/);
+  assert.equal(get('cardPiggyVacationRow').classList.contains('hidden'),true);
+  assert.equal(get('cardPiggyShortfallRow').classList.contains('hidden'),true);
+  assert.equal(requests.filter(r=>['POST','PUT','DELETE'].includes(r.method)).length,0);
+});
+
+test('home breakdown includes only funded vacation reserves and flags goal shortfall', async () => {
+  const {get,responses}=setup();
+  Object.assign(responses['/api/cashflow'], {piggy_bank_balance:12000});
+  responses['/api/piggy-bank']={balance:12000,unassigned:1000,goals_saved:0,goals_shortfall:0,
+    vacation_reserves:[{amount:11000,reserved:11000}],movements:[]};
+  await get('refreshBtn').listeners.click();
+  assert.match(get('cardPiggyFree').textContent,/1\s000,00/);
+  assert.match(get('cardPiggyVacation').textContent,/11\s000,00/);
+  assert.equal(get('cardPiggyVacationRow').classList.contains('hidden'),false);
+  Object.assign(responses['/api/cashflow'], {piggy_bank_balance:3000});
+  responses['/api/piggy-bank']={balance:3000,unassigned:0,goals_saved:5000,goals_shortfall:2000,
+    vacation_reserves:[],movements:[]};
+  await get('refreshBtn').listeners.click();
+  assert.match(get('cardPiggyFree').textContent,/^0,00/);
+  assert.match(get('cardPiggyShortfall').textContent,/2\s000,00/);
+  assert.equal(get('cardPiggyShortfallRow').classList.contains('hidden'),false);
+  assert.equal(get('cardPiggyVacationRow').classList.contains('hidden'),true);
+});
+
+test('home breakdown does not show stale, incomplete or inconsistent values', async () => {
+  const {get,responses}=setup();
+  Object.assign(responses['/api/cashflow'], {piggy_bank_balance:3000});
+  responses['/api/piggy-bank']={balance:3000,unassigned:1000,goals_saved:2000,goals_shortfall:0,movements:[]};
+  await get('refreshBtn').listeners.click();
+  assert.match(get('cardPiggyGoals').textContent,/2\s000,00/);
+  responses['/api/piggy-bank']={balance:4000,unassigned:1000,goals_saved:3000,movements:[]};
+  await get('refreshBtn').listeners.click();
+  assert.equal(get('cardPiggyFree').textContent,'—');
+  assert.equal(get('cardPiggyGoals').textContent,'—');
+  assert.match(get('cardPiggy').textContent,/3\s000,00/);
+  responses['/api/piggy-bank']={balance:3000,movements:[]};
+  await get('refreshBtn').listeners.click();
+  assert.equal(get('cardPiggyFree').textContent,'—');
+  responses['/api/piggy-bank']={balance:3000,unassigned:1000,goals_saved:1000,movements:[]};
+  await get('refreshBtn').listeners.click();
+  assert.equal(get('cardPiggyGoals').textContent,'—');
+});
+
+test('home breakdown updates immediately on moving money inside the piggy bank', async () => {
+  const {get,responses}=setup();
+  Object.assign(responses['/api/cashflow'], {piggy_bank_balance:3000});
+  responses['/api/piggy-bank']={balance:3000,unassigned:1000,goals_saved:2000,goals_shortfall:0,movements:[]};
+  await get('refreshBtn').listeners.click();
+  responses['/api/piggy-goals/transfer']={balance:3000,unassigned:500,goals_saved:2500,goals_shortfall:0,movements:[]};
+  get('piggyGoalMoveFrom').value='';
+  get('piggyGoalMoveTo').value='1';
+  get('piggyGoalMoveAmount').value='500';
+  await get('piggyGoalMoveForm').listeners.submit({preventDefault(){}});
+  assert.match(get('cardPiggyFree').textContent,/500,00/);
+  assert.match(get('cardPiggyGoals').textContent,/2\s500,00/);
+  assert.match(get('cardPiggy').textContent,/3\s000,00/);
+  assert.match(get('cardReservesTotal').textContent,/3\s040,00/);
+});
+
+test('home wide reserve cards share an equal-height grid and inline breakdown', () => {
+  const html=fs.readFileSync(path.join(__dirname,'../app/static/index.html'),'utf8');
+  const css=fs.readFileSync(path.join(__dirname,'../app/static/styles.css'),'utf8');
+  assert.match(html,/class="mtile-wide-stack"[\s\S]*class="mtile mtile-wide mtile-piggy"[\s\S]*class="mtile mtile-wide mtile-sum"/);
+  assert.match(html,/class="mtile-breakdown"[\s\S]*Свободно <b[^>]*id="cardPiggyFree"[\s\S]*Цели <b[^>]*id="cardPiggyGoals"/);
+  assert.match(css,/\.hero-card \.mtile-wide-stack\{[^}]*grid-template-rows:repeat\(2,minmax\(0,1fr\)\)/);
+});
+
 test('paid bill card keeps title, amount and paid total in horizontal rows', () => {
   const {sandbox,get} = setup();
   vm.runInContext(`state.plan=[{

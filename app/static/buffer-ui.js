@@ -2,6 +2,7 @@
   let bufferState = { buffer: null, piggy: { balance: 0, movements: [] } };
   // Closed periods of the plan are hidden until the user asks for them.
   let showPast = false;
+  let refreshVersion = 0;
 
   function initData() {
     if (typeof getTelegramInitData === "function") return getTelegramInitData();
@@ -453,6 +454,9 @@
 
   function renderPiggy() {
     const piggy = bufferState.piggy || { balance: 0, movements: [] };
+    // Goal mutations also call renderPiggy directly, without a full reload.
+    ++refreshVersion;
+    window.renderHomePiggyBreakdown?.(piggy);
     setText("piggyBalance", formatMoney(piggy.balance));
     renderGoals(piggy);
     renderVacationReserves(piggy);
@@ -719,14 +723,18 @@
   });
 
   async function refresh(flow) {
+    const version = ++refreshVersion;
     try {
       const [buffer, piggy] = await Promise.all([
         flow ? Promise.resolve(flow) : request("/api/buffer"), request("/api/piggy-bank"),
       ]);
+      if (version !== refreshVersion) return;
       bufferState = { buffer, piggy };
       renderBuffer();
       renderPiggy();
     } catch (error) {
+      if (version !== refreshVersion) return;
+      window.renderHomePiggyBreakdown?.(null);
       if (typeof toast === "function") toast(error.message);
     }
   }

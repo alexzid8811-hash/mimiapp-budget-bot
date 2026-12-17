@@ -7,7 +7,7 @@
   <title>Мой бюджет</title>
   <script src="https://telegram.org/js/telegram-web-app.js?63"></script>
   <script src="/static/theme.js?v=20261020-daily-cap"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=20261120-delay-notes" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261217-home-reserve-cards" />
 <link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
 </head>
 <body>
@@ -28,8 +28,22 @@
           <div class="money-tiles" aria-label="Деньги на карте и резервы">
           <div class="mtile"><span><i class="dot dot-card"></i>На карте</span><strong class="num" id="cardCash">—</strong><small id="cardCashNote">на дни периода</small></div>
           <div class="mtile"><span><i class="dot dot-buffer"></i>Буфер</span><strong class="num" id="cardBuffer">—</strong><small>под обязательные платежи</small></div>
-          <div class="mtile"><span><i class="dot dot-piggy"></i>Копилка</span><strong class="num" id="cardPiggy">—</strong><small>отдельные накопления</small></div>
-          <div class="mtile mtile-sum"><span><i class="dot dot-split"></i>Буфер + копилка</span><strong class="num" id="cardReservesTotal">—</strong><small>все резервы</small></div>
+          <div class="mtile-wide-stack">
+            <div class="mtile mtile-wide mtile-piggy">
+              <div class="mtile-wide-icon" aria-hidden="true"><div class="mtile-icon-box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 8V5l-4 2h-4a7 7 0 0 0-7 7v1l-1 1h2l2 3v2h3v-2h5v2h3v-3l2-3h2v-4h-3l-1-2M4 13H3a2 2 0 0 1-2-2m10-1h4"/><circle cx="18" cy="12" r=".65" fill="currentColor" stroke="none"/><circle cx="11" cy="3" r="2"/></svg></div></div>
+              <div class="mtile-wide-main"><span><i class="dot dot-piggy"></i>Копилка</span><strong class="num" id="cardPiggy">—</strong></div>
+              <div class="mtile-wide-meta">
+                <div class="mtile-breakdown"><span>Свободно <b class="num mtile-free" id="cardPiggyFree">—</b></span><i class="mtile-breakdown-divider" aria-hidden="true"></i><span>Цели <b class="num" id="cardPiggyGoals">—</b></span></div>
+                <div class="mtile-extra hidden" id="cardPiggyVacationRow">Отпускные <b class="num" id="cardPiggyVacation">—</b></div>
+                <div class="mtile-extra mtile-deficit hidden" id="cardPiggyShortfallRow">Не хватает на цели <b class="num" id="cardPiggyShortfall">—</b></div>
+              </div>
+            </div>
+            <div class="mtile mtile-wide mtile-sum">
+              <div class="mtile-wide-icon" aria-hidden="true"><div class="mtile-icon-box"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m2 8 10-6 10 6-10 6zM2 12l10 6 10-6M2 16l10 6 10-6"/></svg></div></div>
+              <div class="mtile-wide-main"><span><i class="dot dot-split"></i>Буфер + копилка</span><strong class="num" id="cardReservesTotal">—</strong></div>
+              <div class="mtile-wide-meta"><small>все резервы</small></div>
+            </div>
+          </div>
         </div>
         </div>
         <div id="overspendPanel" class="card overspend-panel hidden">
@@ -781,9 +795,9 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/static/budget-date.js?v=20261020-daily-cap"></script>
   <script src="/static/money-input.js?v=20261020-daily-cap"></script>
-  <script src="/static/app.js?v=bill-piggy-overrun"></script>
-  <script src="/static/cashflow-ui.js?v=20261207-home-reserve-balances"></script>
-  <script src="/static/buffer-ui.js?v=bill-piggy-overrun"></script>
+  <script src="/static/app.js?v=20261217-home-reserve-cards"></script>
+  <script src="/static/cashflow-ui.js?v=20261217-home-reserve-cards"></script>
+  <script src="/static/buffer-ui.js?v=20261217-home-reserve-cards"></script>
   <script src="/static/design-ui.js?v=20261120-delay-periods"></script>
   <script src="/static/backup.js?v=20260925-excel"></script>
   <script src="/static/analytics-ui.js?v=20261122-delay-carry"></script>
