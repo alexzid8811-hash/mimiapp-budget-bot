@@ -8,7 +8,7 @@ from . import clock, payday_delays, planning, vacation_funds
 from .budget import add_months
 from .db import connect
 from .ledger import (
-    LedgerInput, Sinking, allocation_day, buffer_rows, cap_rule, daterange, run_ledger, safe_rate_from,
+    LedgerInput, Sinking, Cycle, allocation_day, buffer_rows, cap_rule, daterange, run_ledger, safe_rate_from,
     spare_buffer,
 )
 from .money import amount, cents
@@ -124,7 +124,13 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
     data_end = add_months(horizon, months)
     # Yearly payments are saved up for a year ahead, so their dates and the
     # paydays before them are needed beyond the forecast.
-    sinking_end = add_months(data_end, 12)
+    # Custom schedules can extend beyond the normal forecast. Only expand
+    # the date range when such a rule exists (including an archived one).
+    with connect() as con:
+        max_interval = con.execute(
+            "SELECT MAX(interval_months) FROM bill_rules WHERE user_id=?", (uid,)
+        ).fetchone()[0] or 0
+    sinking_end = add_months(data_end, max(12, max_interval))
     schedule = payday_schedule(uid, start - MARGIN, sinking_end + MARGIN)
     paydays = sorted(schedule["paydays"])
     overrides, confirmed = income_overrides(uid, set(paydays))
@@ -184,6 +190,7 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
     buffer_out: dict[date, int] = {}
     bills_out: dict[date, int] = {}
     reserved = 0
+    cycle_refunds = []
     window = (uid, start.isoformat(), today.isoformat())
     with connect() as con:
         for row in con.execute(
@@ -212,7 +219,7 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
             _add(buffer_in, day, cents(row["amount"]))
             _add(deferred_vacation, day, -cents(row["amount"]))
         for row in con.execute(
-            "SELECT t.amount,t.tx_date,t.bill_due_date,t.bill_planned_amount,"
+            "SELECT t.amount,t.tx_date,t.bill_due_date,t.bill_planned_amount,t.bill_rule_id,t.bill_carry,"
             "COALESCE(CASE WHEN p.direction='withdraw' THEN -p.amount ELSE p.amount END,0) AS to_piggy "
             "FROM transactions t "
             "LEFT JOIN piggy_bank_movements p ON p.user_id=t.user_id AND p.bill_payment_id=t.id "
@@ -228,7 +235,12 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
             # difference after the bill's deposit or withdrawal from the piggy bank.
             _add(bills_out, max(start, min(due, paid_on)), planned)
             difference = planned - actual - cents(row["to_piggy"])
-            if difference > 0:
+            if difference > 0 and row["bill_carry"]:
+                # The debt was released at its nominal date; the unspent
+                # amount returns to the *same rule's* reserve on payment.
+                _add(bills_out, paid_on, -difference)
+                cycle_refunds.append((row["bill_rule_id"], paid_on, difference))
+            elif difference > 0:
                 _add(card_in, paid_on, difference)
             elif difference < 0:
                 _add(card_out, paid_on, -difference)
@@ -301,13 +313,33 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
     unpaid: dict[date, int] = {}
     sinking: list[Sinking] = []
     since = planning.yearly_bill_since(uid, start, sinking_end)
-    for event in planning.bill_events(uid, start, sinking_end):
-        if event.get("paid"):
-            continue
+    cycle_since = planning.cycle_bill_since(uid, start, sinking_end)
+    events = planning.bill_events(uid, start, sinking_end)
+    cycles = []
+    # If a custom rule later becomes monthly/yearly, its earlier earmarked
+    # balance still belongs to that rule and can fund its next occurrence.
+    custom_from = {}
+    for event in events:
+        if event.get("interval_months") or event.get("bill_carry"):
+            due = date.fromisoformat(event["due_date"])
+            custom_from[event["id"]] = min(custom_from.get(event["id"], due), due)
+    for rid, day, _ in cycle_refunds:
+        custom_from[rid] = min(custom_from.get(rid, day), day)
+    for event in events:
         due = date.fromisoformat(event["due_date"])
-        value = cents(event["amount"])
         key = (event["id"], event["due_date"])
-        if key in since and due > today:
+        paid = event.get("paid")
+        value = cents(event["planned_amount"] if paid else event["amount"])
+        custom = event["id"] in custom_from and due >= custom_from[event["id"]]
+        if custom:
+            interval = event.get("interval_months") or (12 if event.get("month_of_year") else 0)
+            release = max(start, min(due, date.fromisoformat(event["paid_on"]))) if paid else due
+            if not paid or date.fromisoformat(event["paid_on"]) >= start:
+                first = max(start, cycle_since.get(key, since.get(key, start)), add_months(due, -interval))
+                cycles.append(Cycle(event["id"], due, value, first, release))
+        if paid:
+            continue
+        if not custom and key in since and due > today:
             sinking.append(Sinking(due, value, max(since[key], add_months(due, -12))))
         if due > data_end:
             continue
@@ -322,6 +354,7 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
         bills_out=bills_out, card_in=card_in, card_cover=card_cover, card_out=card_out,
         card_to_piggy=card_to_piggy, stored_allocations=stored, stored_cap_kept=stored_kept,
         buffer_out=buffer_out, caps=caps, cap_topups=topups, cap_moves=moves, sinking=sinking,
+        cycles=cycles, cycle_refunds=cycle_refunds,
         buffer_floor=cents(floor), funding_adjustments=deferred_vacation, bridge_in=bridge_in,
         delayed_funding={day: payday_delays.funding_day(row) for day, row in delays.items()},
         delayed_receipts={day: row["received_on"] for day, row in delays.items() if row["funding_on"]},

@@ -612,10 +612,16 @@ def _ensure_accounts_schema(con: sqlite3.Connection) -> None:
     if "month_of_year" not in bill_columns:
         # A yearly obligatory payment: due on day_of_month of this month only.
         con.execute("ALTER TABLE bill_rules ADD COLUMN month_of_year INTEGER CHECK(month_of_year BETWEEN 1 AND 12)")
+    if "interval_months" not in bill_columns:
+        con.execute("ALTER TABLE bill_rules ADD COLUMN interval_months INTEGER CHECK(interval_months BETWEEN 2 AND 36)")
+    if "first_due_date" not in bill_columns:
+        con.execute("ALTER TABLE bill_rules ADD COLUMN first_due_date TEXT")
     envelope_columns = {row[1] for row in con.execute("PRAGMA table_info(envelope_accounts)")}
     if "assigned_at" not in envelope_columns:
         con.execute("ALTER TABLE envelope_accounts ADD COLUMN assigned_at TEXT")
     transaction_columns = {row[1] for row in con.execute("PRAGMA table_info(transactions)")}
+    if "bill_carry" not in transaction_columns:
+        con.execute("ALTER TABLE transactions ADD COLUMN bill_carry INTEGER NOT NULL DEFAULT 0 CHECK(bill_carry IN (0,1))")
     if "account_id" not in transaction_columns:
         con.execute("ALTER TABLE transactions ADD COLUMN account_id INTEGER REFERENCES accounts(id)")
     if "funding_envelope" not in transaction_columns:

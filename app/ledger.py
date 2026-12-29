@@ -187,6 +187,83 @@ def sinking_parts(sinking: list[Sinking], funding_days: list[date]) -> list[dict
     return result
 
 
+@dataclass(frozen=True)
+class Cycle:
+    """One occurrence, with a stable nominal due date and actual release day."""
+    rule_id: int
+    due: date
+    amount: int
+    since: date
+    release: date
+
+
+def cycle_reservations(cycles: list[Cycle], refunds: list[tuple[int, date, int]],
+                       funding_days: list[date], waiting: date | None = None):
+    """Reserve each rule independently. Refunds are real, dated credits, not
+    a retroactive reduction of installments already funded.
+
+    The physical ledger removes the full planned bill at its due/release day
+    and restores any unused part on the actual payment day. Decision flows
+    neutralize those reserved parts, so neither the card nor another bill can
+    spend them. A surplus larger than the next target remains earmarked.
+    """
+    from bisect import bisect_left
+    from collections import defaultdict
+
+    adjustments, deposits, deltas = defaultdict(int), defaultdict(int), defaultdict(int)
+    by_rule = defaultdict(list)
+    credits = defaultdict(lambda: defaultdict(int))
+    for cycle in cycles:
+        by_rule[cycle.rule_id].append(cycle)
+    for rid, day, value in refunds:
+        credits[rid][day] += value
+    funding_days = sorted(set(funding_days))
+    funding_set = set(funding_days)
+    for rid in sorted(set(by_rule) | set(credits)):
+        schedule = sorted(by_rule[rid], key=lambda c: (c.due, c.release))
+        releases = defaultdict(list)
+        for cycle in schedule:
+            releases[cycle.release].append(cycle)
+        reserve = 0
+        for day in sorted(funding_set | set(releases) | set(credits[rid])):
+            # Release the old obligation first. Its full planned amount is
+            # already an outflow; only the covered part can be neutralized.
+            for cycle in releases[day]:
+                used = min(reserve, cycle.amount)
+                reserve -= used
+                adjustments[day] += used
+                deltas[day] -= used
+            if day in funding_set and day != waiting:
+                active = next((c for c in schedule if c.since <= day < c.release), None)
+                if active:
+                    # Count the original nominal funding days, even for an
+                    # early payment, so history is not recomputed faster.
+                    remaining = bisect_left(funding_days, active.due) - bisect_left(funding_days, day)
+                    missing = max(0, active.amount - reserve)
+                    if remaining > 0 and missing:
+                        part = missing // remaining
+                        reserve += part
+                        adjustments[day] -= part
+                        deposits[day] += part
+                        deltas[day] += part
+            # A refund confirmed today affects the *next* funding decision,
+            # never an installment that may already have been allocated today.
+            credit = credits[rid][day]
+            if credit:
+                reserve += credit
+                adjustments[day] -= credit
+                deltas[day] += credit
+    days = sorted(deltas)
+    totals = [0]
+    for day in days:
+        totals.append(totals[-1] + deltas[day])
+
+    def kept_before(day: date) -> int:
+        return totals[bisect_left(days, day)]
+
+    return adjustments, deposits, kept_before
+
+
 @dataclass
 class LedgerInput:
     start: date
@@ -220,6 +297,8 @@ class LedgerInput:
     # Unpaid yearly payments, also beyond ``data_end`` (they are included
     # in ``bills_out`` only through it).
     sinking: list[Sinking] = field(default_factory=list)
+    cycles: list[Cycle] = field(default_factory=list)
+    cycle_refunds: list[tuple[int, date, int]] = field(default_factory=list)
     # «Минимум буфера»: money the card periods never get.
     buffer_floor: int = 0
     # Restore the income expected when deciding allocations before a payday.
@@ -310,8 +389,20 @@ def sinking_decisions(inp: LedgerInput, flows: dict[date, int], funding_days: se
             decision_flows[day] = decision_flows.get(day, 0) - value
             sinking_in[day] = sinking_in.get(day, 0) + value
 
+    cycle_funding = [
+        actual for day in funding_all
+        if (actual := inp.delayed_receipts.get(day, inp.delayed_funding.get(day, day))) is not None
+    ]
+    adjustments, deposits, cycle_kept = cycle_reservations(
+        inp.cycles, inp.cycle_refunds, cycle_funding, inp.unconfirmed_payday,
+    )
+    for day, value in adjustments.items():
+        decision_flows[day] = decision_flows.get(day, 0) + value
+    for day, value in deposits.items():
+        sinking_in[day] = sinking_in.get(day, 0) + value
+
     def kept_before(day: date) -> int:
-        return sum(
+        return cycle_kept(day) + sum(
             value
             for item, item_parts in zip(inp.sinking, parts) if item.due >= day
             for part_day, value in item_parts.items() if part_day < day

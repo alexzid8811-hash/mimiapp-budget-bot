@@ -76,6 +76,7 @@ class Bill:
     actual: int = 0              # paid amount
     to_piggy: int = 0            # remainder deposited or overrun withdrawn (negative)
     payment_id: int | None = None
+    carry: bool = False
 
     @property
     def key(self) -> tuple[int, date]:
@@ -314,6 +315,14 @@ def replay(inp: IrregularInput) -> IrregularResult:
             # Free money gets the difference after releasing the reserve and
             # accounting for the bill's linked piggy-bank movement.
             difference = put_aside - bill.actual - bill.to_piggy
+            if bill.carry and difference > 0:
+                # The irregular-income mode funds bills from income rather
+                # than scheduled paydays; its refund is still earmarked.
+                next_bill = next((b for b in needs if b.rule_id == bill.rule_id
+                                  and b.due > max(day, bill.due) and b.key not in paid), None)
+                key = next_bill.key if next_bill else (bill.rule_id, date.max)
+                fund[key] = fund.get(key, 0) + difference
+                difference = 0
             free += difference
             if difference > 0:
                 added += difference

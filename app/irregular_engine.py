@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 
 from . import clock, planning
+from .budget import add_months
 from .db import connect
 from .irregular import (
     Bill, Income, IrregularInput, IrregularResult, IrregularSettings, ReserveMove, Split, bills_horizon,
@@ -142,16 +143,22 @@ def check_reserve(con, uid: int) -> None:
 def _bills(con, uid: int, start: date, today: date, rules: IrregularSettings) -> list[Bill]:
     horizon = bills_horizon(today, rules)
     occurrences: dict[tuple[int, date], Bill] = {}
-    for event in planning.bill_events(uid, start, horizon):
+    # Include the next custom occurrence even beyond the normal look-ahead
+    # so a refund can remain earmarked for it. Ordinary bills keep their scope.
+    events = planning.bill_events(uid, start, max(horizon, add_months(today, 36)))
+    for event in events:
         due = date.fromisoformat(event["due_date"])
+        if due > horizon and not event.get("interval_months"):
+            continue
         occurrences[(int(event["id"]), due)] = Bill(
             rule_id=int(event["id"]), due=due, title=event.get("title") or "Платёж",
             amount=cents(event.get("planned_amount") if event.get("paid") else event["amount"]),
+            carry=bool(event.get("interval_months") or event.get("bill_carry")),
         )
     # Payments since the start, and earlier ones of bills due since the start
     # (paid in advance: the occurrence must not be put aside for again).
     for r in con.execute(
-        "SELECT t.id,t.bill_rule_id,t.bill_due_date,t.tx_date,t.amount,t.bill_planned_amount,t.note,"
+        "SELECT t.id,t.bill_rule_id,t.bill_due_date,t.tx_date,t.amount,t.bill_planned_amount,t.bill_carry,t.note,"
         "COALESCE(CASE WHEN p.direction='withdraw' THEN -p.amount ELSE p.amount END,0) AS to_piggy "
         "FROM transactions t "
         "LEFT JOIN piggy_bank_movements p ON p.user_id=t.user_id AND p.bill_payment_id=t.id "
@@ -168,7 +175,7 @@ def _bills(con, uid: int, start: date, today: date, rules: IrregularSettings) ->
         occurrences[key] = Bill(
             rule_id=key[0], due=due, title=(known.title if known else r["note"]) or "Платёж",
             amount=known.amount if known else planned, paid_on=paid_on, actual=actual,
-            to_piggy=cents(r["to_piggy"]), payment_id=int(r["id"]),
+            to_piggy=cents(r["to_piggy"]), payment_id=int(r["id"]), carry=bool(r["bill_carry"]),
         )
     return list(occurrences.values())
 
@@ -299,7 +306,8 @@ def _bill_rows(inp: IrregularInput, result: IrregularResult) -> list[dict]:
             "missing": amount(max(0, bill.amount - reserved)) if bill.paid_on is None else 0.0,
             "paid": bill.paid_on is not None, "payment_id": bill.payment_id,
             "paid_amount": amount(bill.actual) if bill.paid_on else None,
-            "remainder_destination": "piggy" if bill.to_piggy > 0 else "budget",
+            "bill_carry": bill.carry,
+            "remainder_destination": "carry" if bill.carry else "piggy" if bill.to_piggy > 0 else "budget",
             "remainder_amount": amount(max(0, bill.to_piggy)),
             "overrun_source": "piggy" if bill.to_piggy < 0 else "budget",
             "overrun_from_piggy": amount(max(0, -bill.to_piggy)),

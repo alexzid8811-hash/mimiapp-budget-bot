@@ -89,6 +89,14 @@ class Bill(Record):
     credit_account_id: int | None = Field(default=None, gt=0)
     # A yearly payment: due on day_of_month of this month only.
     month_of_year: int | None = Field(default=None, ge=1, le=12)
+    interval_months: int | None = Field(default=None, ge=2, le=36)
+    first_due_date: date | None = None
+
+    @model_validator(mode='after')
+    def valid_cycle(self):
+        from .planning import validate_cycle
+        validate_cycle(self.interval_months, self.first_due_date, self.day_of_month, self.month_of_year, self.once_date)
+        return self
 
 
 class Transaction(Record):
@@ -100,6 +108,7 @@ class Transaction(Record):
     bill_rule_id: int | None = Field(default=None, gt=0)
     bill_due_date: date | None = None
     bill_planned_amount: float | None = Field(default=None, ge=0)
+    bill_carry: bool = False
     income_destination: Literal['daily', 'buffer', 'piggy', 'split', 'reserve'] = 'daily'
     reserve_percent: float | None = Field(default=None, ge=0, le=100)
     income_source: str = Field(default='', max_length=80)
@@ -110,6 +119,8 @@ class Transaction(Record):
     def bill_fields(self):
         if self.bill_rule_id is not None and (self.type != 'expense' or self.bill_due_date is None):
             raise ValueError('Неверная связь обязательного платежа')
+        if self.bill_carry and (self.bill_rule_id is None or self.bill_planned_amount is None):
+            raise ValueError('Перенос остатка без обязательного платежа')
         if self.tx_date > clock.today():
             raise ValueError('Дата операции в будущем')
         return self
@@ -447,6 +458,8 @@ def validate_backup(payload):
             raise ValueError('Не найден оплаченный обязательный платёж для копилки')
         if payment_id in linked_payments:
             raise ValueError('Повторяющаяся связь обязательного платежа с копилкой')
+        if payment.get('bill_carry') and row['direction'] == 'deposit':
+            raise ValueError('Остаток периодического платежа не может одновременно быть в копилке')
         if row['direction'] == 'withdraw':
             planned = payment['bill_planned_amount']
             if (planned is None or row['source'] != 'daily_budget' or row['movement_date'] != payment['tx_date']

@@ -8,7 +8,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from . import clock, piggy_goals, planning, vacation_funds
 from .validation import APIModel, DatedConditionsIn
@@ -49,8 +49,15 @@ class BillRuleIn(DatedConditionsIn):
     day_of_month: int = Field(ge=1, le=31)
     # Set for a yearly payment: it is due on day_of_month of this month only.
     month_of_year: int | None = Field(default=None, ge=1, le=12)
+    interval_months: int | None = Field(default=None, ge=2, le=36)
+    first_due_date: date | None = None
     category_id: int | None = None
     active: bool = True
+
+    @model_validator(mode="after")
+    def valid_cycle(self):
+        planning.validate_cycle(self.interval_months, self.first_due_date, self.day_of_month, self.month_of_year)
+        return self
 
 
 class CategoryIn(APIModel):
@@ -85,7 +92,7 @@ class BillPaymentIn(APIModel):
 
 class BillPaymentEditIn(APIModel):
     amount: float = Field(ge=0)
-    remainder_destination: Literal["budget", "piggy"] = "budget"
+    remainder_destination: Literal["budget", "piggy", "carry"] = "budget"
     overrun_source: Literal["budget", "piggy"] | None = None
 
 
@@ -298,11 +305,12 @@ def transactions(
         params = (since.isoformat(), uid, limit)
     return rows(
         "SELECT t.*, c.title AS category_title, c.emoji AS category_emoji, b.title AS bill_title, "
-        "CASE WHEN p.direction='deposit' THEN p.amount END AS remainder_amount, "
+        "CASE WHEN t.bill_carry=1 THEN MAX(0,ROUND(COALESCE(t.bill_planned_amount,t.amount)-t.amount,2)) "
+        "WHEN p.direction='deposit' THEN p.amount END AS remainder_amount, "
         "CASE WHEN p.direction='withdraw' THEN p.amount ELSE 0 END AS overrun_from_piggy, "
         "a.title AS account_title, a.emoji AS account_emoji, "
         "a.archived AS account_archived, "
-        "CASE WHEN p.direction='deposit' THEN 'piggy' ELSE 'budget' END AS remainder_destination, "
+        "CASE WHEN t.bill_carry=1 THEN 'carry' WHEN p.direction='deposit' THEN 'piggy' ELSE 'budget' END AS remainder_destination, "
         "CASE WHEN p.direction='withdraw' THEN 'piggy' ELSE 'budget' END AS overrun_source "
         "FROM transactions t LEFT JOIN categories c ON c.id=t.category_id AND c.user_id=t.user_id "
         "LEFT JOIN bill_rules b ON b.id=t.bill_rule_id AND b.user_id=t.user_id "
@@ -522,10 +530,11 @@ def pay_bill(bill_id: int, payload: BillPaymentIn, user: TelegramUser = Depends(
             )
             cur = con.execute(
                 "INSERT INTO transactions(user_id,type,amount,tx_date,category_id,note,bill_rule_id,bill_due_date,"
-                "bill_planned_amount,account_id) VALUES(?, 'expense', ?, ?, ?, ?, ?, ?, ?, ?)",
+                "bill_planned_amount,account_id,bill_carry) VALUES(?, 'expense', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     uid, event["amount"], clock.today().isoformat(), category_id,
                     event["title"], bill_id, payload.due_date.isoformat(), event["amount"], account_id,
+                    int(bool(event.get("interval_months"))),
                 ),
             )
             tx_id = cur.lastrowid
@@ -573,7 +582,12 @@ def edit_bill_payment(
             ).fetchone()
             previous_source = "piggy" if existing and existing["direction"] == "withdraw" else "budget"
             overrun_source = payload.overrun_source or previous_source
-            saved_cents = max(0, difference) if payload.remainder_destination == "piggy" else 0
+            carry = bool(payment["bill_carry"])
+            if payload.remainder_destination == "carry" and not carry:
+                raise HTTPException(422, "Перенос доступен для платежей с периодом в месяцах")
+            # A custom cycle keeps its remainder in the buffer, even if an old
+            # client sends the legacy default "budget".
+            saved_cents = max(0, difference) if not carry and payload.remainder_destination == "piggy" else 0
             withdrawn_cents = max(0, -difference) if overrun_source == "piggy" else 0
             if withdrawn_cents:
                 change = withdrawn_cents
@@ -625,8 +639,8 @@ def edit_bill_payment(
     return {
         "payment": updated,
         "planned_amount": money_amount(planned_cents),
-        "remainder_destination": "piggy" if saved_cents else "budget",
-        "remainder_amount": money_amount(saved_cents),
+        "remainder_destination": "carry" if carry else "piggy" if saved_cents else "budget",
+        "remainder_amount": money_amount(max(0, difference) if carry else saved_cents),
         "overrun_source": "piggy" if withdrawn_cents else "budget",
         "overrun_from_piggy": money_amount(withdrawn_cents),
     }
@@ -674,8 +688,9 @@ def add_bill(payload: BillRuleIn, user: TelegramUser = Depends(current_user)) ->
     with planning.change_conditions(uid, payload.effective_date) as con:
         require_category(con, uid, payload.category_id)
         cur = con.execute(
-            "INSERT INTO bill_rules(user_id,title,amount,day_of_month,month_of_year,category_id,active) VALUES(?,?,?,?,?,?,?)",
-            (uid, payload.title, payload.amount, payload.day_of_month, payload.month_of_year, payload.category_id, int(payload.active)),
+            "INSERT INTO bill_rules(user_id,title,amount,day_of_month,month_of_year,interval_months,first_due_date,category_id,active) VALUES(?,?,?,?,?,?,?,?,?)",
+            (uid, payload.title, payload.amount, payload.day_of_month, payload.month_of_year, payload.interval_months,
+             payload.first_due_date.isoformat() if payload.first_due_date else None, payload.category_id, int(payload.active)),
         )
         rid = cur.lastrowid
     invalidate_current_auto_reserve(uid)
@@ -688,8 +703,9 @@ def edit_bill(rule_id: int, payload: BillRuleIn, user: TelegramUser = Depends(cu
     with planning.change_conditions(uid, payload.effective_date, table="bill_rules", record_id=rule_id) as con:
         require_category(con, uid, payload.category_id)
         cur = con.execute(
-            "UPDATE bill_rules SET title=?,amount=?,day_of_month=?,month_of_year=?,category_id=?,active=? WHERE id=? AND user_id=?",
-            (payload.title, payload.amount, payload.day_of_month, payload.month_of_year, payload.category_id, int(payload.active), rule_id, uid),
+            "UPDATE bill_rules SET title=?,amount=?,day_of_month=?,month_of_year=?,interval_months=?,first_due_date=?,category_id=?,active=? WHERE id=? AND user_id=?",
+            (payload.title, payload.amount, payload.day_of_month, payload.month_of_year, payload.interval_months,
+             payload.first_due_date.isoformat() if payload.first_due_date else None, payload.category_id, int(payload.active), rule_id, uid),
         )
         if cur.rowcount == 0:
             raise HTTPException(404, "Bill rule not found")

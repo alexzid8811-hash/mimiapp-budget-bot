@@ -157,7 +157,7 @@
       }
     }
     if (Number(flow.yearly_saved || 0) > 0) {
-      reason += ` На годовые платежи накоплено ${formatMoney(flow.yearly_saved)}.`;
+      reason += ` На периодические платежи накоплено ${formatMoney(flow.yearly_saved)}.`;
     }
     if (flow.next_income) {
       const d = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short" })

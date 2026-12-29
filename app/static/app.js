@@ -363,7 +363,7 @@ function renderPlan() {
     const paidCaption = Number(p.amount) > planned ? `оплачено · план ${money(planned)}`
       : Number(p.amount) < planned ? `оплачено из ${money(planned)}` : 'оплачено';
     const remainderCaption = Number(p.remainder_amount || 0) > 0
-      ? ` · ${money(p.remainder_amount)} в копилке`
+      ? ` · ${money(p.remainder_amount)} ${p.remainder_destination === "carry" ? "на следующий платеж" : "в копилке"}`
       : '';
     // The button names the action; whether the bill is paid is said next to its date.
     const action = p.paid
@@ -425,7 +425,7 @@ function renderSettings() {
   $("vacationsList").innerHTML = state.vacations.length ? state.vacations.map(v => `
     <div class="list-row"><div class="row-text"><div class="row-title">Отпуск ${fmtDate(v.start_date)} — ${fmtDate(v.end_date)}</div><div class="row-sub">Выплата ${fmtDate(v.payment_date)}${v.note ? ` · ${escapeHtml(v.note)}` : ''}</div></div><div><div class="amount income">${money(v.amount)}</div><div class="actions"><button class="tiny" onclick="editVacation(${v.id})">Изм.</button><button class="tiny danger" onclick="deleteVacation(${v.id})">×</button></div></div></div>`).join("") : `<div class="empty">Отпуска пока не добавлены.</div>`;
 
-  $("billRulesList").innerHTML = b.bill_rules.length ? b.bill_rules.map(r => `<div class="list-row"><div class="row-text"><div class="row-title"><i class="status-dot ${r.active ? "on" : "off"}" title="${r.active ? "Включён" : "Выключен"}" aria-label="${r.active ? "Включён" : "Выключен"}"></i>${escapeHtml(r.title)} · ${r.once_date ? fmtDate(r.once_date) : r.month_of_year ? `${r.day_of_month} ${MONTHS_GENITIVE[r.month_of_year - 1]}` : `${r.day_of_month} числа`}</div><div class="row-sub">${!r.active ? "выключен · не учитывается в бюджете и аналитике" : r.once_date ? "разово · погашение кредитки" : r.month_of_year ? "раз в год" : "ежемесячно"}</div></div><div><div class="amount ${r.active ? "expense" : "muted"}">${money(r.amount)}</div><div class="actions"><button class="tiny" onclick="editBillRule(${r.id})">Изм.</button><button class="tiny danger" onclick="deleteBillRule(${r.id})">×</button></div></div></div>`).join("") : `<div class="empty">Добавьте аренду, кредиты, подписки и другие обязательные платежи.</div>`;
+  $("billRulesList").innerHTML = b.bill_rules.length ? b.bill_rules.map(r => `<div class="list-row"><div class="row-text"><div class="row-title"><i class="status-dot ${r.active ? "on" : "off"}" title="${r.active ? "Включён" : "Выключен"}" aria-label="${r.active ? "Включён" : "Выключен"}"></i>${escapeHtml(r.title)} · ${r.once_date ? fmtDate(r.once_date) : r.interval_months ? `${r.day_of_month} числа` : r.month_of_year ? `${r.day_of_month} ${MONTHS_GENITIVE[r.month_of_year - 1]}` : `${r.day_of_month} числа`}</div><div class="row-sub">${!r.active ? "выключен · не учитывается в бюджете и аналитике" : r.once_date ? "разово · погашение кредитки" : r.interval_months ? `каждые ${r.interval_months} мес. · остаток переносится` : r.month_of_year ? "раз в год" : "ежемесячно"}</div></div><div><div class="amount ${r.active ? "expense" : "muted"}">${money(r.amount)}</div><div class="actions"><button class="tiny" onclick="editBillRule(${r.id})">Изм.</button><button class="tiny danger" onclick="deleteBillRule(${r.id})">×</button></div></div></div>`).join("") : `<div class="empty">Добавьте аренду, кредиты, подписки и другие обязательные платежи.</div>`;
   renderCategories();
 }
 
@@ -866,7 +866,9 @@ function billPaymentDifference() {
 function renderBillPaymentOptions() {
   const hasAmount = String($("billPaymentAmount").value).trim() !== "";
   const difference = billPaymentDifference();
-  $("billRemainderOptions").hidden = !hasAmount || difference >= 0;
+  const carry = $("billPaymentAmount").dataset.carry === "true";
+  $("billRemainderOptions").hidden = carry || !hasAmount || difference >= 0;
+  $("billCarryNote").hidden = !carry || !hasAmount || difference >= 0;
   $("billOverrunOptions").hidden = !hasAmount || difference <= 0;
   if (difference > 0) $("billOverrunLabel").textContent = `Откуда взять доплату ${money(difference / 100)}`;
 }
@@ -879,7 +881,8 @@ window.editBillPayment = paymentId => {
   if (!payment) return;
   $("billPaymentId").value = paymentId;
   $("billPaymentAmount").value = payment.amount;
-  $("billRemainderDestination").value = payment.remainder_destination || "budget";
+  $("billPaymentAmount").dataset.carry = String(Boolean(payment.bill_carry || payment.remainder_destination === "carry"));
+  $("billRemainderDestination").value = payment.remainder_destination === "piggy" ? "piggy" : "budget";
   $("billOverrunSource").value = payment.overrun_source || "budget";
   const planned = payment.planned_amount ?? payment.bill_planned_amount ?? payment.amount;
   $("billPaymentAmount").dataset.planned = planned;
@@ -896,7 +899,7 @@ $("billPaymentForm").addEventListener("submit", async (e) => {
       method: "PUT",
       body: JSON.stringify({
         amount: moneyValue("billPaymentAmount"),
-        remainder_destination: $("billRemainderDestination").value,
+        remainder_destination: $("billPaymentAmount").dataset.carry === "true" ? "carry" : $("billRemainderDestination").value,
         ...(billPaymentDifference() > 0 && { overrun_source: $("billOverrunSource").value }),
       }),
     });
@@ -974,7 +977,9 @@ function openRule(mode, rule = null) {
   // A yearly bill is due on its day of one month; a one-off (credit card)
   // bill keeps its own date and has no periodicity to choose.
   $("billPeriodWrap").style.display = income || rule?.once_date ? "none" : "flex";
-  $("ruleBillPeriod").value = rule?.month_of_year ? "yearly" : "monthly";
+  $("ruleBillPeriod").value = rule?.interval_months ? "cycle" : rule?.month_of_year ? "yearly" : "monthly";
+  $("ruleBillInterval").value = rule?.interval_months || 3;
+  $("ruleBillFirstDue").value = rule?.first_due_date || "";
   $("ruleBillMonth").value = String(rule?.month_of_year || new Date().getMonth() + 1);
   syncBillPeriod();
   $("ruleTitle").value = rule?.title || ""; $("ruleAmount").value = rule?.amount ?? ""; $("ruleDay").value = rule?.day_of_month ?? "";
@@ -987,8 +992,16 @@ function openRule(mode, rule = null) {
 function syncBillPeriod() {
   const yearly = $("ruleMode").value === "bill" && $("ruleBillPeriod").value === "yearly";
   $("billMonthWrap").style.display = yearly ? "flex" : "none";
+  const cycle = $("ruleMode").value === "bill" && $("ruleBillPeriod").value === "cycle";
+  $("billIntervalWrap").style.display = cycle ? "flex" : "none";
+  $("billFirstDueWrap").style.display = cycle ? "flex" : "none";
+  $("ruleBillFirstDue").required = cycle;
+  $("ruleBillInterval").required = cycle;
 }
 $("ruleBillPeriod").addEventListener("change", syncBillPeriod);
+$("ruleBillFirstDue").addEventListener("change", () => {
+  if ($("ruleBillFirstDue").value) $("ruleDay").value = Number($("ruleBillFirstDue").value.slice(-2));
+});
 $("addBillRuleBtn").addEventListener("click", () => openRule("bill"));
 window.editBillRule = id => openRule("bill", state.bootstrap.bill_rules.find(x => x.id === id));
 window.deleteBillRule = async id => { if(!confirm("Удалить платеж?")) return; try { await api(`/api/bill-rules/${id}`, {method:"DELETE"}); await loadAll(); } catch(e) { toast(e.message); } };
@@ -998,7 +1011,7 @@ $("ruleForm").addEventListener("submit", async (e) => {
   const mode = $("ruleMode").value, id = $("ruleId").value;
   let body;
   if (mode === "income") body = { title:$("ruleTitle").value, amount:moneyValue("ruleAmount"), day_of_month:Number($("ruleDay").value), kind:$("ruleKind").value, is_payday:$("ruleIsPayday").checked, active:$("ruleActive").checked, effective_date:$("ruleEffectiveDate").value };
-  else body = { title:$("ruleTitle").value, amount:moneyValue("ruleAmount"), day_of_month:Number($("ruleDay").value), month_of_year:$("ruleBillPeriod").value === "yearly" ? Number($("ruleBillMonth").value) : null, category_id:$("ruleBillCategory").value ? Number($("ruleBillCategory").value) : null, active:$("ruleActive").checked, effective_date:$("ruleEffectiveDate").value };
+  else body = { title:$("ruleTitle").value, amount:moneyValue("ruleAmount"), day_of_month:Number($("ruleDay").value), month_of_year:$("ruleBillPeriod").value === "yearly" ? Number($("ruleBillMonth").value) : null, interval_months:$("ruleBillPeriod").value === "cycle" ? Number($("ruleBillInterval").value) : null, first_due_date:$("ruleBillPeriod").value === "cycle" ? $("ruleBillFirstDue").value : null, category_id:$("ruleBillCategory").value ? Number($("ruleBillCategory").value) : null, active:$("ruleActive").checked, effective_date:$("ruleEffectiveDate").value };
   const base = mode === "income" ? "/api/income-rules" : "/api/bill-rules";
   try { await api(id ? `${base}/${id}` : base, {method:id?"PUT":"POST", body:JSON.stringify(body)}); $("ruleDialog").close(); toast("Сохранено"); await loadAll(); } catch(err){ toast(err.message); }
 });
