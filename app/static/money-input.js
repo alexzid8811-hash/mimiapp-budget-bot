@@ -50,20 +50,53 @@
   function formatField(input) {
     if (!input || !input.matches(selector) || document.activeElement === input) return;
     if (input.value === '') return;
-    input.value = formatMoney(input.value);
+    const formatted = formatMoney(input.value);
+    if (formatted !== input.value) input.value = formatted;
   }
 
   function formatAll() {
     document.querySelectorAll(selector).forEach(formatField);
   }
 
-  document.addEventListener('input', (event) => {
+  function editingOffset(raw, formatted, offset, inputType) {
+    if (offset === 0) return 0;
+    const separator = raw.search(/[.,]/);
+    if (separator !== -1 && offset > separator) {
+      const fraction = raw.slice(separator + 1, offset).replace(/\D/g, '');
+      return Math.min(formatted.length, formatted.indexOf(',') + 1 + fraction.length);
+    }
+
+    // Count from the decimal point so stripped leading zeros don't shift the caret.
+    const integerEnd = separator === -1 ? raw.length : separator;
+    let digitsRight = raw.slice(offset, integerEnd).replace(/\D/g, '').length;
+    let pos = formatted.split(',')[0].length;
+    while (pos > 0 && digitsRight > 0) {
+      pos--;
+      if (formatted[pos] !== ' ') digitsRight--;
+    }
+    // A deleted grouping space comes back. Step across it in the deletion direction.
+    const afterSpace = inputType === 'deleteContentForward' || /\s/.test(raw[offset - 1]);
+    if (formatted[pos - 1] === ' ' && !afterSpace) pos--;
+    return pos;
+  }
+
+  function editMoney(event) {
     const input = event.target;
-    if (!input.matches?.(selector)) return;
-    const formatted = formatEditing(input.value);
+    if (!input.matches?.(selector) || event.isComposing) return;
+    const raw = input.value;
+    const formatted = formatEditing(raw);
+    if (raw === formatted) return;
+
+    const { selectionStart, selectionEnd, selectionDirection } = input;
+    const start = editingOffset(raw, formatted, selectionStart, event.inputType);
+    const end = selectionStart === selectionEnd ? start :
+      editingOffset(raw, formatted, selectionEnd, event.inputType);
     input.value = formatted;
-    try { input.setSelectionRange(formatted.length, formatted.length); } catch (_) {}
-  });
+    input.setSelectionRange(start, end, selectionDirection);
+  }
+
+  document.addEventListener('input', editMoney);
+  document.addEventListener('compositionend', editMoney);
 
   document.addEventListener('blur', (event) => {
     const input = event.target;
