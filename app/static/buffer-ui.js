@@ -155,6 +155,18 @@
       : `${formatDate(forecastEnd)} <small>${forecastEnd.slice(0, 4)} г.</small>`;
     setText("reserveBalance", data.enabled ? formatMoney(data.buffer_balance) : "—");
     setText("bufferPageDaily", data.enabled ? formatMoney(data.available_today) : "—");
+    const cycles = data.cycle_savings || [];
+    const cycleList = document.getElementById("bufferCycleList");
+    document.getElementById("bufferCycleSavings")?.classList.toggle("hidden", !(data.enabled && cycles.length));
+    if (cycleList) cycleList.innerHTML = cycles.map(c => {
+      const due = c.next_due ? `до ${formatDate(c.next_due, true)} · цель ${formatMoney(c.target)}` : "Остаток без следующей даты";
+      const missing = c.next_due ? ` · осталось ${formatMoney(c.missing)}` : "";
+      const debt = Number(c.debt) > 0 ? `<div class="row-sub">Долг отдельно: ${formatMoney(c.debt)}</div>` : "";
+      return `<div class="list-row"><div class="row-text"><div class="row-title">${safe(c.title)}</div><div class="row-sub">${due}${missing}</div>${debt}</div><strong class="num">${formatMoney(c.saved)}</strong></div>`;
+    }).join("");
+    setText("bufferCycleNote", Number(data.cycle_reserve_gap) > 0
+      ? `Расчётный резерв пока не полностью обеспечен: не хватает ${formatMoney(data.cycle_reserve_gap)}. Долги и новые циклы учитываются отдельно.`
+      : "Долги и деньги нового цикла учитываются отдельно. Остатки не идут в дневной бюджет или копилку.");
     const shortfall = document.getElementById("bufferShortfall");
     if (data.enabled && Number(data.capital_shortfall || 0) > 0) {
       shortfall.textContent = `Даже без повседневных трат не хватает ${formatMoney(data.capital_shortfall)}. Увеличьте стартовый капитал или скорректируйте обязательные платежи.`;
@@ -253,7 +265,7 @@
     // is shown for the current period only. In the table it may wrap: it is
     // the widest text of the last column.
     const yearlyNote = (p, current) => current && Number(p.yearly_saved) > 0
-      ? `<small class="yearly-note">из них на годовые ${formatMoney(p.yearly_saved)}</small>` : "";
+      ? `<small class="yearly-note">из них ${cycles.length ? "накоплено на платежи" : "на годовые"} ${formatMoney(p.yearly_saved)}</small>` : "";
     const plural = n => n%100>=11&&n%100<=14?"дней":n%10===1?"день":n%10>=2&&n%10<=4?"дня":"дней";
     const pastToggle = document.getElementById("bufPastToggle");
     if (pastToggle) {

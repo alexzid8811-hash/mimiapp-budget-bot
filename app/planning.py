@@ -5,7 +5,7 @@ import json
 from copy import deepcopy
 
 from . import clock, payday_delays
-from .budget import Period, add_months, occurrences
+from .budget import Period, add_months, month_date, occurrences
 from .db import connect
 from .money import amount, cents
 from .payroll import PayrollConfig, payroll_events_between
@@ -13,7 +13,7 @@ from .payroll import PayrollConfig, payroll_events_between
 PAYROLL_COLUMNS = ('payroll_enabled', 'salary_gross', 'bonus_gross', 'tax_rate', 'salary_day', 'advance_day')
 INCOME_COLUMNS = ('id', 'title', 'amount', 'day_of_month', 'kind', 'is_payday', 'active')
 BILL_COLUMNS = ('id', 'title', 'amount', 'day_of_month', 'category_id', 'active', 'once_date', 'credit_account_id',
-                'month_of_year')
+                'month_of_year', 'interval_months', 'first_due_date')
 
 
 def live_conditions(con, uid):
@@ -235,7 +235,12 @@ def bill_due_dates(rule, left, right):
         once = date.fromisoformat(rule['once_date'])
         return [once] if left <= once <= right else []
     days = occurrences([rule['day_of_month']], left, right)
-    if rule.get('month_of_year'):
+    if rule.get('interval_months') and rule.get('first_due_date'):
+        anchor = date.fromisoformat(str(rule['first_due_date']))
+        interval = int(rule['interval_months'])
+        days = [day for day in days if day >= anchor and
+                ((day.year - anchor.year) * 12 + day.month - anchor.month) % interval == 0]
+    elif rule.get('month_of_year'):
         days = [day for day in days if day.month == int(rule['month_of_year'])]
     return days
 
@@ -252,7 +257,7 @@ def bill_events(uid, start, end):
                         'planned_amount': rule['amount'],
                         'paid': False,
                         'payment_id': None,
-                        'remainder_destination': 'budget',
+                        'remainder_destination': 'carry' if rule.get('interval_months') else 'budget',
                         'remainder_amount': 0,
                         'overrun_source': 'budget',
                         'overrun_from_piggy': 0,
@@ -260,7 +265,7 @@ def bill_events(uid, start, end):
     with connect() as con:
         for row in con.execute(
             "SELECT t.bill_rule_id,t.bill_due_date,t.id AS payment_id,t.amount,t.note,t.category_id,"
-            "t.bill_planned_amount,t.tx_date,p.direction AS piggy_direction,p.amount AS piggy_amount "
+            "t.bill_planned_amount,t.bill_carry,t.tx_date,p.direction AS piggy_direction,p.amount AS piggy_amount "
             "FROM transactions t LEFT JOIN piggy_bank_movements p "
             "ON p.user_id=t.user_id AND p.bill_payment_id=t.id "
             "WHERE t.user_id=? AND t.bill_rule_id IS NOT NULL AND t.bill_due_date BETWEEN ? AND ?",
@@ -277,8 +282,12 @@ def bill_events(uid, start, end):
                 paid=True,
                 paid_on=row['tx_date'],
                 payment_id=row['payment_id'],
-                remainder_destination='piggy' if row['piggy_direction'] == 'deposit' else 'budget',
-                remainder_amount=row['piggy_amount'] if row['piggy_direction'] == 'deposit' else 0,
+                bill_carry=bool(row['bill_carry']),
+                remainder_destination=('carry' if row['bill_carry'] else
+                                       'piggy' if row['piggy_direction'] == 'deposit' else 'budget'),
+                remainder_amount=(amount(max(0, cents(planned if planned is not None else row['amount']) -
+                                              cents(row['amount']))) if row['bill_carry'] else
+                                  row['piggy_amount'] if row['piggy_direction'] == 'deposit' else 0),
                 overrun_source='piggy' if row['piggy_direction'] == 'withdraw' else 'budget',
                 overrun_from_piggy=row['piggy_amount'] if row['piggy_direction'] == 'withdraw' else 0,
             )
@@ -288,7 +297,7 @@ def bill_events(uid, start, end):
     # version (the later one).
     by_period = {}
     for event in events.values():
-        period = event['due_date'][:4] if event.get('month_of_year') else event['due_date'][:7]
+        period = event['due_date'][:4] if event.get('month_of_year') and not event.get('interval_months') else event['due_date'][:7]
         by_period.setdefault((event['id'], period), []).append(event)
     result = []
     for group in by_period.values():
@@ -313,6 +322,35 @@ def yearly_bill_since(uid, start, end):
             for day in bill_due_dates(rule, left, right):
                 result[(rid, day.isoformat())] = since[rid]
     return result
+
+
+def cycle_bill_since(uid, start, end):
+    """First day of the active schedule for each custom-period occurrence."""
+    active, result = {}, {}
+    for left, right, conditions in condition_segments(uid, start, end):
+        current = {r['id']: r for r in conditions['bill_rules']
+                   if r['active'] and r.get('interval_months') and not r.get('once_date')}
+        next_active = {}
+        for rid, rule in current.items():
+            signature = (rule['interval_months'], rule['first_due_date'], rule['day_of_month'])
+            old = active.get(rid)
+            since = old[1] if old and old[0] == signature else left
+            next_active[rid] = (signature, since)
+            for day in bill_due_dates(rule, left, right):
+                result[(rid, day.isoformat())] = since
+        active = next_active
+    return result
+
+
+def validate_cycle(interval, anchor, day, yearly=None, once=None):
+    if (interval is None) != (anchor is None):
+        raise ValueError('Укажите период в месяцах и дату первого платежа')
+    if interval is not None:
+        if yearly is not None or once is not None:
+            raise ValueError('Нельзя совмещать разные графики платежа')
+        anchor = date.fromisoformat(str(anchor))
+        if anchor != month_date(anchor.year, anchor.month, day):
+            raise ValueError('Дата первого платежа не соответствует дню месяца')
 
 
 def mandatory_map(uid, start, end):

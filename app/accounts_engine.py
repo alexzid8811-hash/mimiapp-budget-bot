@@ -216,7 +216,7 @@ def budget_ops(uid: int, mode: str) -> list[BudgetOp]:
             "AND t.user_id=p.user_id WHERE p.user_id=? AND p.bill_payment_id IS NOT NULL", (uid,))}
         rows = [dict(r) for r in con.execute(
             "SELECT t.id,t.type,t.amount,t.tx_date,t.account_id,t.bill_rule_id,t.bill_due_date,t.created_at,"
-            "t.bill_planned_amount,t.income_destination,t.funding_envelope,a.kind AS account_kind,"
+            "t.bill_planned_amount,t.bill_carry,t.income_destination,t.funding_envelope,a.kind AS account_kind,"
             "EXISTS(SELECT 1 FROM emergency_reserve_movements m WHERE m.user_id=t.user_id "
             "AND m.expense_transaction_id=t.id) AS reserve_linked,"
             "EXISTS(SELECT 1 FROM piggy_bank_movements m WHERE m.user_id=t.user_id "
@@ -287,7 +287,8 @@ def budget_ops(uid: int, mode: str) -> list[BudgetOp]:
                 moved = cents(movement["moved"])
                 physical[source] = physical.get(source, 0) - moved
                 physical[target] = physical.get(target, 0) + moved
-        envelopes = {"buffer": -released, "spending": released - paid - to_piggy, "piggy": to_piggy}
+        carry = max(0, released - paid - to_piggy) if r.get("bill_carry") else 0
+        envelopes = {"buffer": -released + carry, "spending": released - paid - to_piggy - carry, "piggy": to_piggy}
         ops.append(BudgetOp(day, envelopes, physical, r["created_at"]))
 
     if mode == "payroll":

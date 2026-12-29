@@ -28,7 +28,7 @@ def _nearest_unpaid_bills(user_id: int, today: date) -> tuple[date | None, list[
     """Return every unpaid active bill on the nearest payment date."""
     with connect() as con:
         rules = con.execute(
-            "SELECT id,title,amount,day_of_month,once_date,month_of_year FROM bill_rules "
+            "SELECT id,title,amount,day_of_month,once_date,month_of_year,interval_months,first_due_date FROM bill_rules "
             "WHERE user_id=? AND active=1 AND archived=0",
             (user_id,),
         ).fetchall()
@@ -39,8 +39,15 @@ def _nearest_unpaid_bills(user_id: int, today: date) -> tuple[date | None, list[
                 due = date.fromisoformat(rule["once_date"])
                 if due < today:
                     continue
-            elif rule["month_of_year"]:
-                due = planning.bill_due_dates(dict(rule), today, today + timedelta(days=366))[0]
+            elif rule["interval_months"] or rule["month_of_year"]:
+                # A future first date may lie beyond a normal recurrence.
+                anchor = date.fromisoformat(rule["first_due_date"]) if rule["first_due_date"] else today
+                from .budget import add_months
+                until = add_months(max(today, anchor), rule["interval_months"] or 12)
+                dates = planning.bill_due_dates(dict(rule), today, until)
+                if not dates:
+                    continue
+                due = dates[0]
             else:
                 due = _next_rule_due_date(int(rule["day_of_month"]), today)
             paid = con.execute(

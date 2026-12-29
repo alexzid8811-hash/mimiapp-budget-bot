@@ -18,7 +18,7 @@ from .db import connect, ensure_user, user_scope
 
 
 router = APIRouter(prefix="/api/backup", tags=["backup"])
-BACKUP_VERSION = 18
+BACKUP_VERSION = 19
 
 SETTINGS_COLUMNS = (
     "currency",
@@ -55,11 +55,11 @@ TABLE_COLUMNS = {
     "income_rules": ("id", "title", "amount", "day_of_month", "kind", "is_payday", "active", "archived", "created_at"),
     "bill_rules": (
         "id", "title", "amount", "day_of_month", "category_id", "active", "archived",
-        "once_date", "credit_account_id", "month_of_year", "created_at",
+        "once_date", "credit_account_id", "month_of_year", "interval_months", "first_due_date", "created_at",
     ),
     "transactions": (
         "id", "type", "amount", "tx_date", "category_id", "note",
-        "bill_rule_id", "bill_due_date", "bill_planned_amount", "income_destination",
+        "bill_rule_id", "bill_due_date", "bill_planned_amount", "bill_carry", "income_destination",
         "reserve_percent", "income_source", "account_id", "funding_envelope", "created_at",
     ),
     "vacations": ("id", "start_date", "end_date", "amount", "payment_date", "note", "reserve_in_piggy", "created_at"),
@@ -235,12 +235,12 @@ def restore_user_data(user_id: int, payload: dict) -> dict:
             for row in data["bill_rules"]:
                 cur = con.execute(
                     "INSERT INTO bill_rules(user_id,title,amount,day_of_month,category_id,active,archived,once_date,"
-                    "credit_account_id,month_of_year,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "credit_account_id,month_of_year,interval_months,first_due_date,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         user_id, str(row["title"]), float(row.get("amount", 0)), int(row["day_of_month"]),
                         category_ids.get(row.get("category_id")), int(row["active"]), int(row["archived"]),
                         row.get("once_date"), account_ids.get(row.get("credit_account_id")), row.get("month_of_year"),
-                        _created_at(row),
+                        row.get("interval_months"), row.get("first_due_date"), _created_at(row),
                     ),
                 )
                 bill_ids[row.get("id")] = int(cur.lastrowid)
@@ -249,13 +249,13 @@ def restore_user_data(user_id: int, payload: dict) -> dict:
             for row in data["transactions"]:
                 cur = con.execute(
                     "INSERT INTO transactions(user_id,type,amount,tx_date,category_id,note,bill_rule_id,bill_due_date,"
-                    "bill_planned_amount,income_destination,reserve_percent,income_source,account_id,funding_envelope,"
-                    "created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "bill_planned_amount,bill_carry,income_destination,reserve_percent,income_source,account_id,funding_envelope,"
+                    "created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         user_id, str(row["type"]), float(row["amount"]), str(row["tx_date"]),
                         category_ids.get(row.get("category_id")), str(row.get("note") or ""),
                         bill_ids.get(row.get("bill_rule_id")), row.get("bill_due_date"),
-                        row.get("bill_planned_amount"), row.get("income_destination", "daily"),
+                        row.get("bill_planned_amount"), int(row.get("bill_carry", False)), row.get("income_destination", "daily"),
                         row.get("reserve_percent"), str(row.get("income_source") or ""),
                         account_ids.get(row.get("account_id")), row.get("funding_envelope"), _created_at(row),
                     ),

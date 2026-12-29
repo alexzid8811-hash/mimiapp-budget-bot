@@ -200,6 +200,11 @@
           <div class="card"><span class="muted">Можно сегодня</span><strong class="summary-number" id="bufferPageDaily">—</strong></div>
         </div>
         <div id="bufferShortfall" class="warning hidden"></div>
+        <div id="bufferCycleSavings" class="card hidden">
+          <div class="section-head"><h3>Накопления на периодические платежи</h3></div>
+          <div id="bufferCycleList"></div>
+          <p class="muted" id="bufferCycleNote">Долги и деньги нового цикла учитываются отдельно. Остатки не идут в дневной бюджет или копилку.</p>
+        </div>
         <div id="bufferSpare" class="card buffer-spare hidden">
           <div class="section-head"><h3>Лишнее в буфере</h3><strong class="summary-number num" id="bufferSpareAmount">—</strong></div>
           <p class="muted" id="bufferSpareText">—</p>
@@ -679,7 +684,9 @@
       <input id="ruleId" type="hidden" />
       <label>Название<input id="ruleTitle" required maxlength="80" /></label>
       <label>Сумма<input id="ruleAmount" data-money type="text" inputmode="decimal" autocomplete="off" required placeholder="0,00" /></label>
-      <label id="billPeriodWrap">Как часто<select id="ruleBillPeriod"><option value="monthly">Каждый месяц</option><option value="yearly">Раз в год</option></select></label>
+      <label id="billPeriodWrap">Как часто<select id="ruleBillPeriod"><option value="monthly">Каждый месяц</option><option value="yearly">Раз в год</option><option value="cycle">Каждые N месяцев (с переносом остатка)</option></select></label>
+      <label id="billIntervalWrap" style="display:none">Период, месяцев<input id="ruleBillInterval" type="number" min="2" max="36" value="3" /></label>
+      <label id="billFirstDueWrap" style="display:none">Первый платеж<input id="ruleBillFirstDue" type="date" /></label>
       <label>День месяца<input id="ruleDay" type="number" min="1" max="31" required /></label>
       <label id="billMonthWrap">Месяц<select id="ruleBillMonth"><option value="1">января</option><option value="2">февраля</option><option value="3">марта</option><option value="4">апреля</option><option value="5">мая</option><option value="6">июня</option><option value="7">июля</option><option value="8">августа</option><option value="9">сентября</option><option value="10">октября</option><option value="11">ноября</option><option value="12">декабря</option></select></label>
       <div id="incomeRuleFields">
@@ -780,6 +787,7 @@
           </select>
         </label>
       </div>
+      <p id="billCarryNote" class="muted" hidden>Остаток останется в буфере на следующий платеж. В копилку и на карту он не перейдет.</p>
       <div id="billOverrunOptions" hidden>
         <label><span id="billOverrunLabel">Откуда взять доплату</span>
           <select id="billOverrunSource">

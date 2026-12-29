@@ -76,6 +76,7 @@ class Bill:
     actual: int = 0              # paid amount
     to_piggy: int = 0            # remainder deposited or overrun withdrawn (negative)
     payment_id: int | None = None
+    carry: bool = False
 
     @property
     def key(self) -> tuple[int, date]:
@@ -162,6 +163,7 @@ class IrregularResult:
     days_without_income: int
     shortfall: Shortfall | None
     bills: list[Bill]
+    carried: dict[int, int] = field(default_factory=dict)
 
     @property
     def bills_total(self) -> int:
@@ -267,6 +269,7 @@ def replay(inp: IrregularInput) -> IrregularResult:
     splits: dict[int, Split] = {}
     last_income: date | None = None
     today_numbers = (0, 0, 0, 0, 0)
+    carried = {}
 
     def reserve_move(day: date, kind: str, signed: int, reason: str, ref: int | None) -> None:
         nonlocal reserve, violation
@@ -314,6 +317,16 @@ def replay(inp: IrregularInput) -> IrregularResult:
             # Free money gets the difference after releasing the reserve and
             # accounting for the bill's linked piggy-bank movement.
             difference = put_aside - bill.actual - bill.to_piggy
+            if bill.carry and difference > 0:
+                # The irregular-income mode funds bills from income rather
+                # than scheduled paydays; its refund is still earmarked.
+                next_bill = next((b for b in needs if b.rule_id == bill.rule_id
+                                  and b.due > max(day, bill.due) and b.key not in paid), None)
+                key = next_bill.key if next_bill else (bill.rule_id, date.max)
+                fund[key] = fund.get(key, 0) + difference
+                if bill.payment_id is not None:
+                    carried[bill.payment_id] = difference
+                difference = 0
             free += difference
             if difference > 0:
                 added += difference
@@ -387,4 +400,5 @@ def replay(inp: IrregularInput) -> IrregularResult:
         days_without_income=(today - anchor).days,
         shortfall=shortfall,
         bills=sorted(inp.bills, key=lambda b: (b.due, b.rule_id)),
+        carried=carried,
     )
