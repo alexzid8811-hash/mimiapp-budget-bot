@@ -195,6 +195,7 @@ h1,h2,h3,p{margin:0}
 /* ---------- Формы ---------- */
 label.field{display:flex;flex-direction:column;gap:6px;margin:12px 0;font-size:13px;color:var(--muted)}
 input,select{width:100%;border:1px solid var(--line);background:var(--bg);border-radius:12px;padding:12px;font-size:16px;outline:none}
+input:not([type]),input[type=text],input[type=search],textarea{-webkit-user-select:text;user-select:text;-webkit-touch-callout:default}
 input:focus,select:focus{border-color:var(--accent)}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .grid2 label.field{margin:6px 0}
