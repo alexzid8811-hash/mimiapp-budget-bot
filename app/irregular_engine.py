@@ -145,10 +145,15 @@ def _bills(con, uid: int, start: date, today: date, rules: IrregularSettings) ->
     occurrences: dict[tuple[int, date], Bill] = {}
     # Include the next custom occurrence even beyond the normal look-ahead
     # so a refund can remain earmarked for it. Ordinary bills keep their scope.
-    events = planning.bill_events(uid, start, max(horizon, add_months(today, 36)))
+    custom = {r[0] for r in con.execute(
+        "SELECT id FROM bill_rules WHERE user_id=? AND interval_months IS NOT NULL "
+        "UNION SELECT bill_rule_id FROM transactions WHERE user_id=? AND bill_carry=1",
+        (uid, uid),
+    )}
+    events = planning.bill_events(uid, start, max(horizon, add_months(today, 36)) if custom else horizon)
     for event in events:
         due = date.fromisoformat(event["due_date"])
-        if due > horizon and not event.get("interval_months"):
+        if due > horizon and event["id"] not in custom:
             continue
         occurrences[(int(event["id"]), due)] = Bill(
             rule_id=int(event["id"]), due=due, title=event.get("title") or "Платёж",
@@ -308,7 +313,7 @@ def _bill_rows(inp: IrregularInput, result: IrregularResult) -> list[dict]:
             "paid_amount": amount(bill.actual) if bill.paid_on else None,
             "bill_carry": bill.carry,
             "remainder_destination": "carry" if bill.carry else "piggy" if bill.to_piggy > 0 else "budget",
-            "remainder_amount": amount(max(0, bill.to_piggy)),
+            "remainder_amount": amount(result.carried.get(bill.payment_id, 0) if bill.carry else max(0, bill.to_piggy)),
             "overrun_source": "piggy" if bill.to_piggy < 0 else "budget",
             "overrun_from_piggy": amount(max(0, -bill.to_piggy)),
         })

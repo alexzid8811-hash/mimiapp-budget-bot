@@ -212,6 +212,7 @@ def cycle_reservations(cycles: list[Cycle], refunds: list[tuple[int, date, int]]
 
     adjustments, deposits, deltas = defaultdict(int), defaultdict(int), defaultdict(int)
     by_rule = defaultdict(list)
+    rule_deltas = defaultdict(lambda: defaultdict(int))
     credits = defaultdict(lambda: defaultdict(int))
     for cycle in cycles:
         by_rule[cycle.rule_id].append(cycle)
@@ -225,6 +226,7 @@ def cycle_reservations(cycles: list[Cycle], refunds: list[tuple[int, date, int]]
         for cycle in schedule:
             releases[cycle.release].append(cycle)
         reserve = 0
+        active_before, basis, count, index = None, 0, 0, 0
         for day in sorted(funding_set | set(releases) | set(credits[rid])):
             # Release the old obligation first. Its full planned amount is
             # already an outflow; only the covered part can be neutralized.
@@ -233,6 +235,8 @@ def cycle_reservations(cycles: list[Cycle], refunds: list[tuple[int, date, int]]
                 reserve -= used
                 adjustments[day] += used
                 deltas[day] -= used
+                rule_deltas[rid][day] -= used
+                active_before = None
             if day in funding_set and day != waiting:
                 active = next((c for c in schedule if c.since <= day < c.release), None)
                 if active:
@@ -241,11 +245,18 @@ def cycle_reservations(cycles: list[Cycle], refunds: list[tuple[int, date, int]]
                     remaining = bisect_left(funding_days, active.due) - bisect_left(funding_days, day)
                     missing = max(0, active.amount - reserve)
                     if remaining > 0 and missing:
-                        part = missing // remaining
+                        # Keep the original division until a real change
+                        # (refund, missed funding or another occurrence).
+                        # This assigns rounding kopecks exactly once.
+                        if active != active_before or count - index != remaining:
+                            active_before, basis, count, index = active, missing, remaining, 0
+                        part = basis * (index + 1) // count - basis * index // count
+                        index += 1
                         reserve += part
                         adjustments[day] -= part
                         deposits[day] += part
                         deltas[day] += part
+                        rule_deltas[rid][day] += part
             # A refund confirmed today affects the *next* funding decision,
             # never an installment that may already have been allocated today.
             credit = credits[rid][day]
@@ -253,12 +264,21 @@ def cycle_reservations(cycles: list[Cycle], refunds: list[tuple[int, date, int]]
                 reserve += credit
                 adjustments[day] -= credit
                 deltas[day] += credit
-    days = sorted(deltas)
-    totals = [0]
-    for day in days:
-        totals.append(totals[-1] + deltas[day])
+                rule_deltas[rid][day] += credit
+                active_before = None
 
-    def kept_before(day: date) -> int:
+    def prefix(values):
+        days = sorted(values)
+        totals = [0]
+        for day in days:
+            totals.append(totals[-1] + values[day])
+        return days, totals
+
+    total = prefix(deltas)
+    per_rule = {rid: prefix(values) for rid, values in rule_deltas.items()}
+
+    def kept_before(day: date, rule_id: int | None = None) -> int:
+        days, totals = total if rule_id is None else per_rule.get(rule_id, ([], [0]))
         return totals[bisect_left(days, day)]
 
     return adjustments, deposits, kept_before
@@ -354,6 +374,7 @@ class LedgerResult:
     # end of each day (a part of ``buffer_end``).
     sinking_in: dict[date, int] = field(default_factory=dict)
     sinking_end: dict[date, int] = field(default_factory=dict)
+    cycle_saved: dict[int, int] = field(default_factory=dict)
     # Part of the planned card allocation used to repay the piggy bank.
     reallocated_to_piggy: dict[date, int] = field(default_factory=dict)
     period_opening: dict[date, int] = field(default_factory=dict)
@@ -401,7 +422,9 @@ def sinking_decisions(inp: LedgerInput, flows: dict[date, int], funding_days: se
     for day, value in deposits.items():
         sinking_in[day] = sinking_in.get(day, 0) + value
 
-    def kept_before(day: date) -> int:
+    def kept_before(day: date, rule_id: int | None = None) -> int:
+        if rule_id is not None:
+            return cycle_kept(day, rule_id)
         return cycle_kept(day) + sum(
             value
             for item, item_parts in zip(inp.sinking, parts) if item.due >= day
@@ -648,8 +671,12 @@ def run_ledger(inp: LedgerInput) -> LedgerResult:
     lowest = 0
     lowest_date = None
     for day in daterange(inp.today, inp.data_end):
-        if buffer_end[day] < lowest:
-            lowest, lowest_date = buffer_end[day], day
+        # A custom reserve must be backed by actual buffer money. Report a
+        # shortfall even if the buffer is positive but its earmarks are not
+        # fully covered. Legacy-only budgets retain their original semantics.
+        covered = buffer_end[day] - (sinking_end[day] if inp.cycles or inp.cycle_refunds else 0)
+        if covered < lowest:
+            lowest, lowest_date = covered, day
 
     return LedgerResult(
         periods=periods,
@@ -677,6 +704,8 @@ def run_ledger(inp: LedgerInput) -> LedgerResult:
         carry_buffer_trims=carry_buffer_trims,
         sinking_in=sinking_in,
         sinking_end=sinking_end,
+        cycle_saved={rid: kept_before(inp.today + ONE_DAY, rid) for rid in
+                     ({c.rule_id for c in inp.cycles} | {rid for rid, _, _ in inp.cycle_refunds})},
         reallocated_to_piggy=reallocated_to_piggy,
         period_opening=opening_by_start,
         bridge_limits=bridge_limits,

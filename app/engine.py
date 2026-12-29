@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 
 from . import clock, payday_delays, planning, vacation_funds
-from .budget import add_months
+from .budget import add_months, month_date
 from .db import connect
 from .ledger import (
     LedgerInput, Sinking, Cycle, allocation_day, buffer_rows, cap_rule, daterange, run_ledger, safe_rate_from,
@@ -316,6 +316,7 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
     cycle_since = planning.cycle_bill_since(uid, start, sinking_end)
     events = planning.bill_events(uid, start, sinking_end)
     cycles = []
+    cycle_debts = {}
     # If a custom rule later becomes monthly/yearly, its earlier earmarked
     # balance still belongs to that rule and can fund its next occurrence.
     custom_from = {}
@@ -335,8 +336,13 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
             interval = event.get("interval_months") or (12 if event.get("month_of_year") else 0)
             release = max(start, min(due, date.fromisoformat(event["paid_on"]))) if paid else due
             if not paid or date.fromisoformat(event["paid_on"]) >= start:
-                first = max(start, cycle_since.get(key, since.get(key, start)), add_months(due, -interval))
+                previous = add_months(due, -interval)
+                if interval and event.get("day_of_month"):
+                    previous = month_date(previous.year, previous.month, event["day_of_month"])
+                first = max(start, cycle_since.get(key, since.get(key, start)), previous)
                 cycles.append(Cycle(event["id"], due, value, first, release))
+            if not paid and due <= today:
+                _add(cycle_debts, event["id"], value)
         if paid:
             continue
         if not custom and key in since and due > today:
@@ -374,6 +380,7 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
         "delays": delays,
         "reserved": reserved,
         "unpaid": unpaid,
+        "cycle_debts": cycle_debts,
     }
     return inp, extras
 
@@ -961,6 +968,29 @@ def compute(uid: int, *, force_enabled: bool = False) -> dict:
             "Он не входит в «можно сегодня» и не покрывает перерасход."
         )
 
+    cycle_savings = []
+    cycle_ids = set(actual.cycle_saved) | set(extras["cycle_debts"])
+    if cycle_ids:
+        with connect() as con:
+            rules = {r["id"]: dict(r) for r in con.execute(
+                "SELECT id,title FROM bill_rules WHERE user_id=?", (uid,)
+            )}
+        for rid in sorted(cycle_ids):
+            saved = actual.cycle_saved.get(rid, 0)
+            debt = extras["cycle_debts"].get(rid, 0)
+            next_cycle = min((c for c in inp.cycles if c.rule_id == rid and c.release > today),
+                             key=lambda c: c.due, default=None)
+            if not (saved or debt or next_cycle):
+                continue
+            target = next_cycle.amount if next_cycle else 0
+            cycle_savings.append({
+                "rule_id": rid, "title": rules.get(rid, {}).get("title", "Платёж"),
+                "saved": amount(saved), "debt": amount(debt),
+                "target": amount(target), "missing": amount(max(0, target - saved)),
+                "next_due": next_cycle.due.isoformat() if next_cycle else None,
+            })
+    cycle_gap = max(0, actual.sinking_end.get(today, 0) - max(0, buffer_now)) if cycle_ids else 0
+
     return {
         "enabled": bool(settings["cashflow_enabled"]),
         "settings": settings,
@@ -1014,6 +1044,8 @@ def compute(uid: int, *, force_enabled: bool = False) -> dict:
         "pending_card_allocation": amount(pending),
         "reserved_mandatory": amount(reserved),
         "yearly_saved": amount(actual.sinking_end.get(today, 0)),
+        "cycle_savings": cycle_savings,
+        "cycle_reserve_gap": amount(cycle_gap),
         "current_cash": amount(card_now + buffer_now + pending + reserved),
         "available_cash": amount(card_now + buffer_now + pending),
         "piggy_bank_balance": piggy_balance(uid),

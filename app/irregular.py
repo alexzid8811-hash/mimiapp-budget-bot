@@ -163,6 +163,7 @@ class IrregularResult:
     days_without_income: int
     shortfall: Shortfall | None
     bills: list[Bill]
+    carried: dict[int, int] = field(default_factory=dict)
 
     @property
     def bills_total(self) -> int:
@@ -268,6 +269,7 @@ def replay(inp: IrregularInput) -> IrregularResult:
     splits: dict[int, Split] = {}
     last_income: date | None = None
     today_numbers = (0, 0, 0, 0, 0)
+    carried = {}
 
     def reserve_move(day: date, kind: str, signed: int, reason: str, ref: int | None) -> None:
         nonlocal reserve, violation
@@ -322,6 +324,8 @@ def replay(inp: IrregularInput) -> IrregularResult:
                                   and b.due > max(day, bill.due) and b.key not in paid), None)
                 key = next_bill.key if next_bill else (bill.rule_id, date.max)
                 fund[key] = fund.get(key, 0) + difference
+                if bill.payment_id is not None:
+                    carried[bill.payment_id] = difference
                 difference = 0
             free += difference
             if difference > 0:
@@ -396,4 +400,5 @@ def replay(inp: IrregularInput) -> IrregularResult:
         days_without_income=(today - anchor).days,
         shortfall=shortfall,
         bills=sorted(inp.bills, key=lambda b: (b.due, b.rule_id)),
+        carried=carried,
     )
