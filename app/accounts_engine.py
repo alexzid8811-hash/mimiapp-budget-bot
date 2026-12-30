@@ -596,6 +596,8 @@ def sync_payroll_income(con, uid: int, *, period_start: str, payday: str, value:
     if existing is None and not (confirmed and settings["enabled"]):
         return
     target = account_id or (existing["account_id"] if existing else settings["main_account_id"])
+    if not value and existing:
+        con.execute("DELETE FROM account_incomes WHERE user_id=? AND payroll_period_start=?", (uid, period_start))
     if target is None or not value:
         return
     write_payroll_income(con, uid, period_start, payday, value, target)

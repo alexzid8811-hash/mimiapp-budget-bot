@@ -93,6 +93,7 @@
 
   function delayDetails(period) {
     const rows = [];
+    if (period.payday_excess > 0) rows.push("Превышение в копилку · " + formatMoney(period.payday_excess));
     if (period.delay_until) rows.push(`Из копилки до ${formatDate(period.delay_until)} включительно · ${formatMoney(period.delay_daily)} в день`);
     if (period.received_on) rows.push(`Получено ${formatDate(period.received_on)}`);
     if (period.funding_on && period.funding_on !== period.received_on && period.days_funded_after_delay > 0) {
@@ -421,34 +422,116 @@
     document.getElementById("cashflowIncomePeriodStart").value = period.override_key;
     document.getElementById("cashflowIncomeAmount").value = period.payday_amount;
     document.getElementById("cashflowIncomeCaption").textContent =
-      `${period.kind} ${formatDate(period.payday)} · по расчёту ${formatMoney(period.planned_payday_amount)}`;
+      `${period.kind} ${formatDate(period.payday)} · ожидалось ${formatMoney(period.expected_amount ?? period.planned_payday_amount)}`;
     document.getElementById("resetCashflowIncomeBtn").hidden = confirm || !period.income_overridden || Boolean(period.received_on);
     // Cards and accounts: the confirmed money arrives on the main card or the chosen one.
     window.accountsUi?.prepareField?.("cashflowIncome", { fallback: window.accountsUi?.mainAccountId?.(), visible: confirm });
+    resetIncomePreview();
     document.getElementById("cashflowIncomeDialog").showModal();
   }
 
   window.editCashflowIncome = overrideKey => openIncomeDialog(overrideKey, false);
   window.confirmCashflowIncome = overrideKey => openIncomeDialog(overrideKey, true);
 
-  document.getElementById("cashflowIncomeForm")?.addEventListener("submit", async event => {
+  let incomePreview = null;
+  let incomeVersion = 0;
+  const incomeEl = name => document.getElementById("cashflowIncome" + name);
+
+  function incomeAmount() {
+    const raw = incomeEl("Amount").value;
+    return window.ruMoneyInput?.parseMoney ? window.ruMoneyInput.parseMoney(raw) : Number(raw);
+  }
+
+  function hasExcess(period, value) {
+    return period?.expected_amount != null && (period.income_pending || period.income_confirmed)
+      && Math.round(value * 100) > Math.round(period.expected_amount * 100);
+  }
+
+  function resetIncomePreview() {
+    ++incomeVersion;
+    incomePreview = null;
+    const period = findPayday(incomeEl("PeriodStart").value);
+    const over = hasExcess(period, incomeAmount());
+    incomeEl("Choices").hidden = true;
+    incomeEl("Explanation").hidden = false;
+    incomeEl("Explanation").textContent = over
+      ? "Сумма выше прогноза. Перед сохранением сравните два варианта распределения."
+      : "После сохранения приложение пересчитает бюджет текущего и следующих периодов.";
+    const button = document.getElementById("saveCashflowIncomeBtn");
+    button.disabled = false;
+    button.textContent = over ? "Сравнить варианты"
+      : incomeEl("Form").dataset.mode === "confirm" ? "Получил, пересчитать" : "Сохранить и пересчитать";
+  }
+
+  function showDistribution(period, preview) {
+    const { forecast, piggy } = preview;
+    const excess = (Math.round(incomeAmount() * 100) - Math.round(preview.expected_amount * 100)) / 100;
+    incomeEl("Legend").textContent = "Как распределить превышение " + formatMoney(excess) + "?";
+    const repaid = piggy.delay_repaid || forecast.delay_repaid;
+    incomeEl("Repaid").hidden = !repaid;
+    incomeEl("Repaid").textContent = repaid
+      ? "В суммы пополнений включён возврат за задержку " + formatMoney(repaid) + "." : "";
+    for (const [name, result] of [["Forecast", forecast], ["Piggy", piggy]]) {
+      incomeEl(name).disabled = !!result.error;
+      const buffer = result.take > 0 ? "Из буфера " + formatMoney(result.take)
+        : "В буфер " + formatMoney(result.put_aside);
+      incomeEl(name + "Details").textContent = result.error ||
+        buffer + " · В копилку " + formatMoney(result.to_piggy) + " · На карту " + formatMoney(result.to_card);
+    }
+    const choosePiggy = !piggy.error && (period.payday_excess > 0 || !!forecast.error);
+    incomeEl("Forecast").checked = !forecast.error && !choosePiggy;
+    incomeEl("Piggy").checked = choosePiggy;
+    incomeEl("Choices").hidden = false;
+    incomeEl("Explanation").hidden = true;
+    setText("saveCashflowIncomeBtn", "Подтвердить распределение");
+    incomeEl("Choices").scrollIntoView?.({ block: "nearest" });
+  }
+
+  incomeEl("Amount")?.addEventListener("input", resetIncomePreview);
+  incomeEl("Account")?.addEventListener("change", resetIncomePreview);
+  incomeEl("Dialog")?.addEventListener("close", () => { ++incomeVersion; });
+
+  incomeEl("Form")?.addEventListener("submit", async event => {
     event.preventDefault();
-    const periodStart = document.getElementById("cashflowIncomePeriodStart").value;
-    const raw = document.getElementById("cashflowIncomeAmount").value;
-    const amount = window.ruMoneyInput?.parseMoney ? window.ruMoneyInput.parseMoney(raw) : Number(raw);
-    const confirm = document.getElementById("cashflowIncomeForm").dataset.mode === "confirm";
+    const button = document.getElementById("saveCashflowIncomeBtn");
+    if (button.disabled) return;
+    const periodStart = incomeEl("PeriodStart").value;
+    const period = findPayday(periodStart);
+    const amount = incomeAmount();
+    const confirm = incomeEl("Form").dataset.mode === "confirm";
+    const payload = confirm ? { amount, confirmed: true, ...(window.accountsUi?.fieldPayload?.("cashflowIncome") || {}) } : { amount };
+    const path = "/api/cashflow/income-overrides/" + periodStart;
+    const version = incomeVersion;
+    const compare = hasExcess(period, amount);
+    const needsPreview = compare && incomePreview?.amount !== amount;
+    button.disabled = true;
+    if (needsPreview) button.textContent = "Рассчитываем…";
     try {
-      await request(`/api/cashflow/income-overrides/${periodStart}`, {
-        method: "PUT", body: JSON.stringify(confirm
-          ? { amount, confirmed: true, ...(window.accountsUi?.fieldPayload?.("cashflowIncome") || {}) } : { amount }),
-      });
-      document.getElementById("cashflowIncomeDialog").close();
+      if (compare) {
+        payload.expected_amount = period.expected_amount;
+        if (needsPreview) {
+          const preview = await request(path + "/preview", { method: "POST", body: JSON.stringify(payload) });
+          if (incomeVersion !== version) return;
+          showDistribution(period, preview);
+          incomePreview = { amount, preview, blocked: !!(preview.forecast.error && preview.piggy.error) };
+          return;
+        }
+        payload.distribution = incomeEl("Piggy").checked ? "piggy" : "forecast";
+        payload.preview = incomePreview.preview[payload.distribution];
+      }
+      await request(path, { method: "PUT", body: JSON.stringify(payload) });
+      if (version === incomeVersion) incomeEl("Dialog").close();
       if (typeof toast === "function") {
         toast(confirm ? "Получение подтверждено, бюджет пересчитан" : "Сумма выплаты изменена, бюджет пересчитан");
       }
       await loadAll();
     } catch (error) {
+      if (version !== incomeVersion) return;
+      resetIncomePreview();
+      incomeEl("Explanation").textContent = error.message;
       if (typeof toast === "function") toast(error.message);
+    } finally {
+      if (version === incomeVersion) button.disabled = !!incomePreview?.blocked;
     }
   });
 
@@ -484,7 +567,8 @@
       const vacationDeposit = item.purpose === "vacation_deposit" || item.purpose === "vacation_existing_deposit";
       const toCard = !deposit && item.source === "daily_budget";
       const delayMove = ["payday_delay", "payday_delay_return", "payday_delay_edit_return", "payday_delay_repayment"].includes(item.purpose);
-      const title = delayMove || item.bill_payment_id ? item.note : deposit && item.source === "daily_budget" ? "Из остатка дня"
+      const title = item.purpose === "payday_excess" ? "Превышение выплаты"
+        : delayMove || item.bill_payment_id ? item.note : deposit && item.source === "daily_budget" ? "Из остатка дня"
         : deposit && item.purpose === "from_buffer" ? "Лишнее из буфера"
           : deposit && item.purpose === "cap_excess" ? "Сверх максимума в день" : vacationDeposit ? "Отпускные" : deposit ? "Пополнение"
         : item.purpose === "vacation_buffer" ? "Отпускные в буфер"
@@ -492,7 +576,7 @@
       const sub = [formatDate(item.movement_date), item.goal_title && `${deposit ? "на цель" : "с цели"} «${safe(item.goal_title)}»`,
         item.note && item.note !== title && safe(item.note)].filter(Boolean).join(" · ");
       const linkedBill = Boolean(item.bill_payment_id);
-      return `<div class="list-row"><div class="row-main"><div class="movement-icon ${item.direction}">${deposit ? "+" : "−"}</div><div class="row-text"><div class="row-title">${safe(title)}</div><div class="row-sub">${sub}</div></div></div><div><div class="amount ${deposit ? "income" : "expense"}">${deposit ? "+" : "−"}${formatMoney(item.amount)}</div>${item.purpose === "cap_excess" || vacationDeposit || delayMove || linkedBill ? "" : `<div class="actions"><button class="tiny danger" type="button" onclick="deletePiggyMovement(${item.id})">Удалить</button></div>`}</div></div>`;
+      return `<div class="list-row"><div class="row-main"><div class="movement-icon ${item.direction}">${deposit ? "+" : "−"}</div><div class="row-text"><div class="row-title">${safe(title)}</div><div class="row-sub">${sub}</div></div></div><div><div class="amount ${deposit ? "income" : "expense"}">${deposit ? "+" : "−"}${formatMoney(item.amount)}</div>${item.purpose === "cap_excess" || item.purpose === "payday_excess" || vacationDeposit || delayMove || linkedBill ? "" : `<div class="actions"><button class="tiny danger" type="button" onclick="deletePiggyMovement(${item.id})">Удалить</button></div>`}</div></div>`;
     }).join("");
   }
 

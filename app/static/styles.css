@@ -1184,3 +1184,18 @@ body.mode-irregular .toast{bottom:calc(128px + env(safe-area-inset-bottom))}
 .piggy-free-btn:disabled{opacity:.5;cursor:default}
 .piggy-goals-card .warning{margin:0 0 8px}
 .dialog-actions.single{grid-template-columns:minmax(0,1fr)}
+
+/* Сравнение распределений зарплаты и аванса */
+#cashflowIncomeChoices{min-width:0;margin:16px 0;padding:0;border:0}
+#cashflowIncomeChoices legend{font-weight:700;line-height:1.35;padding:0}
+#cashflowIncomeChoices label{display:flex;flex-direction:row;align-items:flex-start;gap:10px;padding:12px;margin:9px 0 0;border:1px solid var(--line);border-radius:14px;cursor:pointer;color:var(--text);font-size:15px;font-weight:600;line-height:1.4}
+#cashflowIncomeChoices label:has(:checked){background:var(--accent-soft);border-color:var(--accent)}
+#cashflowIncomeChoices label:has(:focus-visible){outline:2px solid var(--accent);outline-offset:2px}
+#cashflowIncomeChoices label:has(:disabled){color:var(--muted);cursor:default}
+#cashflowIncomeChoices input{width:18px;height:18px;margin:2px 0 0;flex:none;padding:0;accent-color:var(--accent);appearance:auto}
+#cashflowIncomeChoices small{display:block;font-size:13px;font-weight:400;margin-top:5px;font-variant-numeric:tabular-nums}
+#cashflowIncomeRepaid{margin-top:10px}
+#cashflowIncomeForm .dialog-actions{margin-top:14px}
+#resetCashflowIncomeBtn[hidden]+#saveCashflowIncomeBtn{grid-column:1/-1}
+#saveCashflowIncomeBtn:disabled{opacity:.6;cursor:default}
+@media(max-width:420px){#cashflowIncomeForm .dialog-actions{grid-template-columns:1fr}}

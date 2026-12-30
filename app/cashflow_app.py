@@ -15,6 +15,7 @@ from pydantic import Field
 
 from . import payroll_app as base
 from . import clock, engine, irregular_engine, payday_delays, piggy_goals, vacation_funds
+from .db import user_transaction
 from .validation import APIModel
 from .savings import check_piggy_history
 from .auth import TelegramUser, current_user
@@ -81,6 +82,9 @@ class BufferToPiggyIn(APIModel):
 
 
 class CashflowIncomeOverrideIn(APIModel):
+    distribution: Literal["forecast", "piggy"] | None = None
+    preview: dict[str, float] | None = None
+    expected_amount: float | None = Field(default=None, ge=0)
     amount: float = Field(ge=0)
     # True when the user confirms the payout actually arrived.
     confirmed: bool = False
@@ -425,98 +429,194 @@ def edit_payday_delay(
     return {"ok": True}
 
 
+def _sync_payday_excess(con, uid, previous_id, value, day, period_start):
+    """Update one linked deposit. Its id also determines ordering in the savings history."""
+    from . import accounts_engine
+
+    if not value:
+        if previous_id:
+            con.execute("DELETE FROM piggy_bank_movements WHERE user_id=? AND id=? AND purpose='payday_excess'",
+                        (uid, previous_id))
+        return None
+    if previous_id:
+        con.execute("UPDATE piggy_bank_movements SET amount=? WHERE user_id=? AND id=?",
+                    (amount(value), uid, previous_id))
+        movement = previous_id
+    else:
+        movement = con.execute(
+            "INSERT INTO piggy_bank_movements(user_id,direction,amount,movement_date,source,purpose) "
+            "VALUES(?,'deposit',?,?,'external','payday_excess')", (uid, amount(value), day)
+        ).lastrowid
+    # Use the account that actually received the full payout. A transfer within
+    # the same account has no impact on the account balance.
+    income = con.execute("SELECT account_id FROM account_incomes WHERE user_id=? AND payroll_period_start=?",
+                         (uid, period_start.isoformat())).fetchone()
+    if income and accounts_engine.settings_for(con, uid)["enabled"]:
+        places, _ = accounts_engine.placement(con, uid)
+        target = places.get("piggy")
+        if target == income["account_id"] or target is None:
+            con.execute("DELETE FROM account_transfers WHERE user_id=? AND piggy_movement_id=?", (uid, movement))
+        else:
+            updated = con.execute(
+                "UPDATE account_transfers SET amount=?,from_account_id=?,to_account_id=? "
+                "WHERE user_id=? AND piggy_movement_id=?",
+                (amount(value), income["account_id"], target, uid, movement))
+            if not updated.rowcount:
+                accounts_engine._linked(con, uid, income["account_id"], target, amount(value), day, piggy=movement)
+    elif previous_id:
+        con.execute("UPDATE account_transfers SET amount=? WHERE user_id=? AND piggy_movement_id=?",
+                    (amount(value), uid, movement))
+    return movement
+
+
+def _check_payout_savings(con, uid, protected):
+    try:
+        check_piggy_history(con, uid, protected)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    piggy_goals.check_fits(con, uid)
+
+
+def _payout_row(uid, period_start):
+    row = editable_payday_row(uid, period_start)
+    if row is None:
+        raise HTTPException(422, "Фактическую сумму можно ввести только для текущей или будущей выплаты")
+    return row
+
+
+def _distribution(flow, period_start):
+    rows = flow["periods"] + flow["past_periods"]
+    payout = next((p for p in rows if p["override_key"] == period_start.isoformat()), None)
+    if payout is None:
+        raise HTTPException(409, "Период выплаты изменился. Обновите буфер.")
+    # A payment held past the following payday is credited to the period of receipt.
+    receipt = payout["received_on"] or payout["payday"]
+    period = next((p for p in rows if p["start"] <= receipt <= p["end"]), payout)
+    return {**{k: period[k] for k in ("put_aside", "take", "to_piggy", "to_card", "buffer")},
+            "delay_repaid": payout["delay_repaid"], "payday_excess": payout["payday_excess"]}
+
+
+@app.post("/api/cashflow/income-overrides/{period_start}/preview")
+def preview_cashflow_income(period_start: date, payload: CashflowIncomeOverrideIn,
+                            user: TelegramUser = Depends(current_user)) -> dict:
+    """Compare both outcomes from the very same snapshot without writing real funds."""
+    with user_transaction(user.id, preview=True) as con:
+        uid = legacy.user_ready(user)
+        row = _payout_row(uid, period_start)
+        result = {"expected_amount": row["expected_amount"]}
+        for choice in ("forecast", "piggy"):
+            con.execute("SAVEPOINT scenario")
+            try:
+                trial = payload.model_copy(update={"distribution": choice, "preview": None})
+                flow = _apply_payout(con, user, period_start, trial, row)
+                result[choice] = _distribution(flow, period_start)
+            except HTTPException as exc:
+                if exc.status_code != 422:
+                    raise
+                result[choice] = {"error": exc.detail}
+            finally:
+                con.execute("ROLLBACK TO scenario")
+                con.execute("RELEASE scenario")
+        return result
+
+
 @app.put("/api/cashflow/income-overrides/{period_start}")
 def save_cashflow_income_override(
     period_start: date,
     payload: CashflowIncomeOverrideIn,
     user: TelegramUser = Depends(current_user),
 ) -> dict:
-    """Actual amount of the salary/advance that funds the card period
-    starting on ``period_start``.  It replaces the forecast for this and every
-    later calculation; closed periods are not editable."""
     uid = legacy.user_ready(user)
-    row = editable_payday_row(uid, period_start)
-    if row is None:
-        raise HTTPException(422, "Фактическую сумму можно ввести только для текущей или будущей выплаты")
-    # Lock in the money already shown for every earlier period before this
-    # edit can change the plan, so the edit only ever affects this period and
-    # the ones after it, no matter which order payouts are edited in.
-    if not row["delay_pending"] and not row["received_on"]:
+    with user_transaction(uid) as con:
+        return _apply_payout(con, user, period_start, payload, _payout_row(uid, period_start))
+
+
+def _apply_payout(con, user, period_start, payload, row):
+    from . import accounts_engine
+
+    uid = user.id
+    today = clock.today()
+    key = period_start.isoformat()
+    payday = date.fromisoformat(row["payday"])
+    delay = payday_delays.load(con, uid).get(payday)
+    old = con.execute("SELECT * FROM cashflow_income_overrides WHERE user_id=? AND period_start=?",
+                      (uid, key)).fetchone()
+    confirmed = bool(payload.confirmed or row["income_pending"] or (old and old["confirmed"]))
+    expected = cents(row["expected_amount"])
+    actual = cents(payload.amount)
+    if payload.expected_amount is not None and cents(payload.expected_amount) != expected:
+        raise HTTPException(409, "Прогноз изменился. Обновите буфер и проверьте сумму выплаты.")
+    old_id = old["excess_movement_id"] if old else None
+    choice = payload.distribution or ("piggy" if old_id else "forecast")
+    if choice == "piggy" and payload.distribution and (
+            not confirmed or payday > today or actual <= expected or not cashflow_settings(uid)["cashflow_enabled"]
+            or irregular_engine.is_irregular(uid)):
+        raise HTTPException(422, "Перевод доступен только при получении выплаты сверх прогноза")
+    excess = max(0, actual - expected) if choice == "piggy" else 0
+    protected = vacation_funds.protected_cents(con, uid)
+    if payload.account_id is not None:
+        from .accounts_app import check_account
+
+        check_account(con, uid, payload.account_id, operation="income")
+    if not delay:
         engine.freeze_allocations_before(uid, period_start)
-    # Entering the amount of a payday that has already come (even through
-    # «Изменить») means the money arrived: it confirms the payday.
-    confirmed = payload.confirmed or row["income_pending"]
-    with legacy.connect() as con:
-        con.execute("BEGIN IMMEDIATE")
-        today = clock.today()
-        payday = date.fromisoformat(row["payday"])
-        delay = payday_delays.load(con, uid).get(payday)
-        was_confirmed = con.execute(
-            "SELECT confirmed,amount FROM cashflow_income_overrides WHERE user_id=? AND period_start=?",
-            (uid, period_start.isoformat()),
-        ).fetchone()
-        preserve_allocation = None
-        settling_now = bool(delay and delay["received_on"] is None and confirmed)
-        if settling_now:
-            if row["delay_revision"] != payday_delays.revision(delay, today):
-                raise HTTPException(409, "Задержка изменилась. Обновите буфер и подтвердите выплату снова.")
-            delay["received_on"] = today
-            delay["funding_on"] = payday_delays.first_regular_day(delay, today)
-            covered = payday_delays.covered_days(delay)
-            unused_days = len(payday_delays.bridge_days(delay)) - len(covered)
-            returned = cents(delay["daily"]) * unused_days
-            _delay_movement(con, uid, "deposit", returned, today)
-            con.execute("UPDATE payday_delays SET received_on=?,funding_on=? WHERE user_id=? AND payday=?",
-                        (today.isoformat(), delay["funding_on"].isoformat(), uid, payday.isoformat()))
-            repayment = payday_delays.amount_to_repay(delay)
-            if (cents(payload.amount) == cents(row["payday_amount"]) and row["delay_base_allocation"] is not None
-                    and delay["funding_on"] <= date.fromisoformat(row["delay_base_end"])
-                    and len(covered) == max(0, (delay["funding_on"] - period_start).days)
-                    and repayment <= min(cents(row["delay_base_allocation"]), cents(payload.amount))):
-                preserve_allocation = (cents(row["delay_base_allocation"]) - repayment,
-                                       cents(row["delay_base_piggy_kept"]))
-        if delay and delay["funding_on"]:
-            _repay_delay(con, uid, payday, delay, payload.amount)
-        if delay and (settling_now or was_confirmed and cents(payload.amount) != cents(was_confirmed["amount"])):
-            con.execute("DELETE FROM card_allocations WHERE user_id=? AND period_start=?",
-                        (uid, period_start.isoformat()))
-        if preserve_allocation is not None:
-            allocation, kept = preserve_allocation
-            con.execute(
-                "INSERT INTO card_allocations(user_id,period_start,funded_on,amount,cap_kept) VALUES(?,?,?,?,?)",
-                (uid, period_start.isoformat(), payday.isoformat(), amount(allocation), amount(kept)),
-            )
-        received_on = (delay["received_on"] or today).isoformat() if delay else row["payday"]
-        if payload.account_id is not None:
-            from .accounts_app import check_account
 
-            check_account(con, uid, payload.account_id, operation="income")
-        con.execute(
-            "INSERT INTO cashflow_income_overrides(user_id,period_start,amount,confirmed) VALUES(?,?,?,?) "
-            "ON CONFLICT(user_id,period_start) DO UPDATE SET "
-            "amount=excluded.amount,confirmed=MAX(confirmed,excluded.confirmed),"
-            "updated_at=CURRENT_TIMESTAMP",
-            (uid, period_start.isoformat(), payload.amount, int(confirmed)),
-        )
-        if confirmed and row["income_pending"]:
-            # Today's morning report was built without this money: send it
-            # again with the new numbers (if it has already gone out).
-            sent = con.execute(
-                "SELECT 1 FROM morning_reports WHERE user_id=? AND report_date=?",
-                (uid, clock.today().isoformat()),
-            ).fetchone()
-            if sent:
-                con.execute("UPDATE settings SET morning_report_resend=1 WHERE user_id=?", (uid,))
-        # The received money arrives on an account; an unconfirmed payout
-        # never touches a balance.
-        from . import accounts_engine
-
-        accounts_engine.sync_payroll_income(
-            con, uid, period_start=period_start.isoformat(), payday=received_on, value=payload.amount,
-            confirmed=bool(confirmed or (was_confirmed and was_confirmed["confirmed"])),
-            account_id=payload.account_id,
-        )
-    return get_buffer(user)
+    # Snapshot the original plan even when the first payment was short. The
+    # amount being edited later is never the reference for a new comparison.
+    card = old["delay_card"] if old else None
+    kept = old["delay_kept"] if old else None
+    settling = bool(delay and not delay["received_on"] and confirmed)
+    if settling:
+        if row["delay_revision"] != payday_delays.revision(delay, today):
+            raise HTTPException(409, "Задержка изменилась. Обновите буфер и подтвердите выплату снова.")
+        delay["received_on"] = today
+        delay["funding_on"] = payday_delays.first_regular_day(delay, today)
+        covered = payday_delays.covered_days(delay)
+        unused = len(payday_delays.bridge_days(delay)) - len(covered)
+        _delay_movement(con, uid, "deposit", cents(delay["daily"]) * unused, today)
+        con.execute("UPDATE payday_delays SET received_on=?,funding_on=? WHERE user_id=? AND payday=?",
+                    (today.isoformat(), delay["funding_on"].isoformat(), uid, payday.isoformat()))
+        due = payday_delays.amount_to_repay(delay)
+        if (row["delay_base_allocation"] is not None
+                and delay["funding_on"] <= date.fromisoformat(row["delay_base_end"])
+                and len(covered) == max(0, (delay["funding_on"] - period_start).days)
+                and due <= min(cents(row["delay_base_allocation"]), expected)):
+            card = amount(cents(row["delay_base_allocation"]) - due)
+            kept = row["delay_base_piggy_kept"]
+    if delay and delay["funding_on"]:
+        if excess and payday_delays.amount_to_repay(delay) > expected:
+            raise HTTPException(422, "Сначала нужно вернуть деньги за задержку. Для полного перевода превышения не хватает выплаты.")
+        _repay_delay(con, uid, payday, delay, amount(actual))
+        if settling or not old or actual != cents(old["amount"]) or bool(old_id) != bool(excess):
+            con.execute("DELETE FROM card_allocations WHERE user_id=? AND period_start=?", (uid, key))
+            if card is not None and actual - excess == expected:
+                con.execute(
+                    "INSERT INTO card_allocations(user_id,period_start,funded_on,amount,cap_kept) VALUES(?,?,?,?,?)",
+                    (uid, key, payday.isoformat(), card, kept),
+                )
+    received_on = delay["received_on"].isoformat() if delay and delay["received_on"] else row["payday"]
+    accounts_engine.sync_payroll_income(
+        con, uid, period_start=key, payday=received_on, value=amount(actual),
+        confirmed=confirmed, account_id=payload.account_id,
+    )
+    movement = _sync_payday_excess(con, uid, old_id, excess, received_on, period_start)
+    con.execute(
+        "INSERT INTO cashflow_income_overrides(user_id,period_start,amount,confirmed,expected_amount,"
+        "delay_card,delay_kept,excess_movement_id) VALUES(?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(user_id,period_start) DO UPDATE SET amount=excluded.amount,confirmed=excluded.confirmed,"
+        "expected_amount=excluded.expected_amount,delay_card=excluded.delay_card,delay_kept=excluded.delay_kept,"
+        "excess_movement_id=excluded.excess_movement_id,updated_at=CURRENT_TIMESTAMP",
+        (uid, key, amount(actual), int(confirmed), amount(expected) if confirmed else None, card, kept, movement),
+    )
+    if confirmed and row["income_pending"]:
+        con.execute("UPDATE settings SET morning_report_resend=1 WHERE user_id=? AND EXISTS "
+                    "(SELECT 1 FROM morning_reports WHERE user_id=? AND report_date=?)",
+                    (uid, uid, today.isoformat()))
+    flow = get_buffer(user)
+    _check_payout_savings(con, uid, protected)
+    if payload.preview is not None and payload.preview != _distribution(flow, period_start):
+        raise HTTPException(409, "Бюджет изменился. Сравните варианты ещё раз.")
+    return flow
 
 
 @app.delete("/api/cashflow/income-overrides/{period_start}")
@@ -524,26 +624,27 @@ def delete_cashflow_income_override(
     period_start: date, user: TelegramUser = Depends(current_user)
 ) -> dict:
     uid = legacy.user_ready(user)
-    with legacy.connect() as con:
+    with user_transaction(uid) as con:
         if period_start - timedelta(days=1) in payday_delays.load(con, uid):
             raise HTTPException(422, "Для задержанной выплаты можно изменить фактическую сумму")
-    if editable_payday_row(uid, period_start) is None:
-        raise HTTPException(422, "Выплата закрытого периода не изменяется")
-    # Freeze with the override still in effect: resetting it is itself an
-    # edit at this payday, so everything before it stays exactly as shown.
-    engine.freeze_allocations_before(uid, period_start)
-    with legacy.connect() as con:
-        deleted = con.execute(
-            "DELETE FROM cashflow_income_overrides WHERE user_id=? AND period_start=?",
-            (uid, period_start.isoformat()),
-        )
-        con.execute(
-            "DELETE FROM account_incomes WHERE user_id=? AND payroll_period_start=?",
-            (uid, period_start.isoformat()),
-        )
-    if deleted.rowcount == 0:
-        raise HTTPException(404, "Корректировка выплаты не найдена")
-    return get_buffer(user)
+        if editable_payday_row(uid, period_start) is None:
+            raise HTTPException(422, "Выплата закрытого периода не изменяется")
+        previous = con.execute("SELECT excess_movement_id FROM cashflow_income_overrides "
+                               "WHERE user_id=? AND period_start=?", (uid, period_start.isoformat())).fetchone()
+        if previous is None:
+            raise HTTPException(404, "Корректировка выплаты не найдена")
+        protected = vacation_funds.protected_cents(con, uid)
+        engine.freeze_allocations_before(uid, period_start)
+        con.execute("DELETE FROM cashflow_income_overrides WHERE user_id=? AND period_start=?",
+                    (uid, period_start.isoformat()))
+        con.execute("DELETE FROM account_incomes WHERE user_id=? AND payroll_period_start=?",
+                    (uid, period_start.isoformat()))
+        if previous["excess_movement_id"]:
+            con.execute("DELETE FROM piggy_bank_movements WHERE user_id=? AND id=?",
+                        (uid, previous["excess_movement_id"]))
+        flow = get_buffer(user)
+        _check_payout_savings(con, uid, protected)
+        return flow
 
 
 @app.get("/api/piggy-bank")
@@ -658,6 +759,8 @@ def delete_piggy_bank_movement(
         ).fetchone()
         if movement is None:
             raise HTTPException(404, "Операция копилки не найдена")
+        if movement["purpose"] == "payday_excess":
+            raise HTTPException(422, "Перевод связан с выплатой. Измените сумму или распределение выплаты.")
         if movement["purpose"] in ("payday_delay", "payday_delay_return", "payday_delay_edit_return",
                                    "payday_delay_repayment"):
             raise HTTPException(422, "Эта операция связана с задержкой выплаты")

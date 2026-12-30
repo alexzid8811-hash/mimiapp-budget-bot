@@ -7,7 +7,7 @@
   <title>Мой бюджет</title>
   <script src="https://telegram.org/js/telegram-web-app.js?63"></script>
   <script src="/static/theme.js?v=20261020-daily-cap"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=money-selection-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=payday-distribution-1" />
 <link href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
 </head>
 <body>
@@ -768,7 +768,17 @@
       <p id="cashflowIncomeCaption" class="muted"></p>
       <label><span id="cashflowIncomeLabel">Получено фактически</span><input id="cashflowIncomeAmount" data-money type="text" inputmode="decimal" autocomplete="off" required placeholder="0,00" /></label>
       <label id="cashflowIncomeAccountField" class="hidden">На какую карту пришло<select id="cashflowIncomeAccount"></select></label>
-      <p class="muted">После сохранения приложение автоматически пересчитает дневной лимит, свободные деньги и остаток буфера во всех следующих периодах.</p>
+      <p class="muted" id="cashflowIncomeExplanation" aria-live="polite"></p>
+      <fieldset id="cashflowIncomeChoices" hidden>
+        <legend id="cashflowIncomeLegend"></legend>
+        <label><input id="cashflowIncomeForecast" name="distribution" type="radio" value="forecast" checked />
+          <span>Распределить по будущим периодам<small id="cashflowIncomeForecastDetails"></small></span>
+        </label>
+        <label><input id="cashflowIncomePiggy" name="distribution" type="radio" value="piggy" />
+          <span>Сразу отправить превышение в копилку<small id="cashflowIncomePiggyDetails"></small></span>
+        </label>
+        <p id="cashflowIncomeRepaid" class="muted" hidden></p>
+      </fieldset>
       <div class="dialog-actions"><button class="secondary" id="resetCashflowIncomeBtn" type="button">Вернуть расчёт</button><button class="primary big" value="default" id="saveCashflowIncomeBtn">Сохранить и пересчитать</button></div>
     </form>
   </dialog>
@@ -805,7 +815,7 @@
   <script src="/static/money-input.js?v=money-selection-1"></script>
   <script src="/static/app.js?v=20261217-home-reserve-cards"></script>
   <script src="/static/cashflow-ui.js?v=20261217-home-reserve-cards"></script>
-  <script src="/static/buffer-ui.js?v=20261217-home-reserve-cards"></script>
+  <script src="/static/buffer-ui.js?v=payday-distribution-1"></script>
   <script src="/static/design-ui.js?v=20261120-delay-periods"></script>
   <script src="/static/backup.js?v=20260925-excel"></script>
   <script src="/static/analytics-ui.js?v=20261122-delay-carry"></script>

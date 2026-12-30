@@ -84,6 +84,9 @@ def test_cycle_payment_api_late_carry_and_backup(tmp_path, monkeypatch):
         cashflow_snapshot(1)
         now[0] = date(2027, 1, 13)
         before = cashflow_snapshot(1)
+        refreshed = cashflow_snapshot(1)
+        assert before["buffer_balance"] == refreshed["buffer_balance"]
+        assert before["card_balance"] == refreshed["card_balance"]
         old = next(c for c in before["cycle_savings"] if c["rule_id"] == rid)
         assert old["debt"] == 10000
         assert old["next_due"] == "2027-03-13"
@@ -105,7 +108,7 @@ def test_cycle_payment_api_late_carry_and_backup(tmp_path, monkeypatch):
         assert round(before["current_cash"] - after["current_cash"], 2) == 8000
 
         data = export_user_data(1)
-        assert data["backup_version"] == 19
+        assert data["backup_version"] == 20
         restore_user_data(1, data)
         restored = cashflow_snapshot(1)
         assert any(c["title"] == "Серверы" and c["saved"] == new["saved"]

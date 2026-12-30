@@ -401,3 +401,122 @@ def test_analytics_updates_when_a_delay_is_marked_shortened_and_cancelled(budget
     cancelled = analytics()
     assert cancelled["end"] == "2026-11-20"
     assert cancelled["payday_delays"] == []
+
+
+PAYOUT = "/api/cashflow/income-overrides/2026-11-21"
+
+
+@pytest.mark.parametrize("days", [0, 3])
+def test_excess_preview_commit_restore_and_change_distribution(budget, days):
+    client, advance = budget
+    assert client.put("/api/daily-cap", json={"amount": 1800, "excess_to": "piggy"}).is_success
+    advance("2026-11-20")
+    if days:
+        assert delay(client, days, "extension-1").is_success
+        advance("2026-11-23")
+    expected = payday(client)["expected_amount"]
+    before = export_user_data(1)
+    body = {"amount": expected + 12345.67, "confirmed": True, "expected_amount": expected}
+    preview = client.post(PAYOUT + "/preview", json=body)
+    assert preview.is_success, preview.text
+    assert export_user_data(1)["data"] == before["data"]
+    options = preview.json()
+    assert options["piggy"]["payday_excess"] == 12345.67
+    assert options["piggy"]["delay_repaid"] == 1800 * days
+    assert options["forecast"]["payday_excess"] == 0
+    stale = {**options["piggy"], "buffer": options["piggy"]["buffer"] + 1}
+    assert client.put(PAYOUT, json={**body, "distribution": "piggy", "preview": stale}).status_code == 409
+    assert export_user_data(1)["data"] == before["data"]
+    assert confirm(client, expected).is_success
+    reference = client.get("/api/buffer").json()["periods"]
+    restore_user_data(1, before)
+    for choice in ["piggy", "piggy", "forecast", "piggy"]:
+        response = client.put(PAYOUT, json={**body, "distribution": choice, "preview": options[choice]})
+        assert response.is_success, response.text
+        actual = payday(client)
+        assert all(actual[k] == v for k, v in options[choice].items())
+        records = export_user_data(1)
+        movements = records["data"]["piggy_bank_movements"]
+        transfers = [m for m in movements if m["purpose"] == "payday_excess"]
+        assert len(transfers) == int(choice == "piggy")
+        assert sum(m["purpose"] == "payday_delay_repayment" for m in movements) == int(bool(days))
+        if transfers:
+            assert transfers[0]["amount"] == 12345.67
+            assert client.delete(f"/api/piggy-bank/movements/{transfers[0]['id']}").status_code == 422
+            restore_user_data(1, records)
+            assert payday(client)["payday_excess"] == 12345.67
+            for plan, row in zip(reference, client.get("/api/buffer").json()["periods"], strict=True):
+                for key in ("buffer", "to_card", "mandatory", "put_aside", "take"):
+                    assert row[key] == plan[key]
+    # Undoing a one-kopeck shortfall must also restore the original late allocation.
+    assert confirm(client, expected - .01).is_success
+    assert payday(client)["payday_excess"] == 0
+    assert confirm(client, expected).is_success
+    assert payday(client)["buffer"] == reference[0]["buffer"]
+    assert payday(client)["to_piggy"] == reference[0]["to_piggy"]
+
+
+def test_excess_uses_manual_forecast_and_rejects_stale_preview(budget):
+    client, advance = budget
+    assert client.put(PAYOUT, json={"amount": 51000}).is_success
+    advance("2026-11-20")
+    assert payday(client)["expected_amount"] == 51000
+    body = {"amount": 53000, "distribution": "piggy"}
+    assert client.put(PAYOUT, json={**body, "expected_amount": 50000}).status_code == 409
+    assert payday(client)["income_pending"]
+    assert client.put(PAYOUT, json=body).is_success
+    assert payday(client)["payday_excess"] == 2000
+    assert client.put(PAYOUT, json={**body, "amount": 54000}).is_success
+    assert payday(client)["payday_excess"] == 3000
+    backup = export_user_data(1)
+    move = next(m for m in backup["data"]["piggy_bank_movements"] if m["purpose"] == "payday_excess")
+    move["amount"] += 1
+    with pytest.raises(ValueError):
+        restore_user_data(1, backup)
+    assert client.delete(PAYOUT).is_success
+    assert payday(client)["income_pending"]
+    assert not any(m["purpose"] == "payday_excess" for m in export_user_data(1)["data"]["piggy_bank_movements"])
+
+
+def test_spent_excess_cannot_be_removed_by_edit_or_reset(budget):
+    client, advance = budget
+    advance("2026-11-20")
+    expected = payday(client)["expected_amount"]
+    body = {"amount": expected + 20000, "distribution": "piggy"}
+    assert client.put(PAYOUT, json=body).is_success
+    assert client.post("/api/piggy-bank/withdraw", json={"amount": 29000}).is_success
+    before = export_user_data(1)["data"]
+    assert client.put(PAYOUT, json={"amount": expected}).status_code == 422
+    assert client.delete(PAYOUT).status_code == 422
+    assert export_user_data(1)["data"] == before
+
+
+def test_small_forecast_cannot_divert_money_owed_for_delay(budget):
+    client, advance = budget
+    assert client.put(PAYOUT, json={"amount": 1000}).is_success
+    advance("2026-11-20")
+    assert delay(client, 2, "extension-1").is_success
+    owed = payday(client)["delay_daily"] * 2
+    assert 1000 < owed < 5000
+    advance("2026-11-22")
+    assert client.put(PAYOUT, json={"amount": 5000, "distribution": "piggy"}).status_code == 422
+    assert payday(client)["income_pending"]
+    assert confirm(client, 5000).is_success
+    assert payday(client)["delay_repaid"] == owed
+
+
+def test_excess_after_next_payday_is_previewed_in_period_of_receipt(budget):
+    client, advance = budget
+    advance("2026-11-20")
+    assert delay(client, 1, "extension-1").is_success
+    advance("2026-12-08")
+    body = {"amount": payday(client)["expected_amount"] + 1234, "confirmed": True}
+    preview = client.post(PAYOUT + "/preview", json=body).json()["piggy"]
+    assert preview["delay_repaid"] == 1800
+    assert preview["payday_excess"] == 1234
+    response = client.put(PAYOUT, json={**body, "distribution": "piggy", "preview": preview})
+    assert response.is_success, response.text
+    received = next(p for p in response.json()["periods"] if p["start"] <= "2026-12-08" <= p["end"])
+    assert received["to_piggy"] == preview["to_piggy"] >= 3034
+    movement, = [m for m in export_user_data(1)["data"]["piggy_bank_movements"] if m["purpose"] == "payday_excess"]
+    assert movement["movement_date"] == "2026-12-08"

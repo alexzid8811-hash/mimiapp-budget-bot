@@ -934,7 +934,7 @@ def test_backup_v11_round_trip_keeps_cards_and_their_history(client):
     before = ok(client.get("/api/accounts"))
     budget = ok(client.get("/api/cashflow"))["available_today"]
     backup = export_user_data(1)
-    assert backup["backup_version"] == 18
+    assert backup["backup_version"] == 20
     assert all(backup["data"][t] for t in ACCOUNT_TABLES)
     ensure_user(2)
     restore_user_data(2, backup)
@@ -1094,3 +1094,20 @@ def test_spending_today_lists_credit_piggy_and_outside_apart(client):
     assert "Кредиткой (растёт долг, не из суммы на день):\n• Пылесос — 3 000,00 ₽" in text
     assert "Из копилки:\n• Подарок — 200,00 ₽" in text
     assert "Вне бюджета:\n• Чужие деньги — 70,00 ₽" in text
+
+
+def test_payroll_excess_is_linked_once_and_removed_on_reset(client, monkeypatch):
+    main, savings = two_cards(client, {"piggy": 1})
+    monkeypatch.setattr(clock, "today", lambda: date(2026, 9, 22))
+    url = f"/api/cashflow/income-overrides/{advance_key(client)}"
+    original = balances(client)[0]
+    for extra in [2500, 2500, 1700]:
+        ok(client.put(url, json={"amount": 100000 + extra, "confirmed": True, "distribution": "piggy"}))
+        values = balances(client)[0]
+        assert values["Карта 1"] == original["Карта 1"] + 100000
+        assert values["Карта 2"] == original["Карта 2"] + extra
+        move, = linked(client)
+        assert (move["from_account_id"], move["to_account_id"], move["amount"]) == (main, savings, extra)
+    ok(client.delete(url))
+    assert linked(client) == []
+    assert balances(client)[0] == original
