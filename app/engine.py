@@ -135,6 +135,13 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
     paydays = sorted(schedule["paydays"])
     overrides, confirmed = income_overrides(uid, set(paydays))
     with connect() as con:
+        payout_details = {
+            date.fromisoformat(r["period_start"]) - timedelta(days=1): r
+            for r in con.execute(
+                "SELECT o.period_start,o.expected_amount,m.amount AS excess FROM cashflow_income_overrides o "
+                "LEFT JOIN piggy_bank_movements m ON m.id=o.excess_movement_id AND m.user_id=o.user_id "
+                "WHERE o.user_id=? AND o.expected_amount IS NOT NULL", (uid,))
+        }
         vacation_rows = vacation_funds.rows(con, uid, today)
         delays = {day: row for day, row in payday_delays.load(con, uid).items() if day in schedule["paydays"]}
     vacation_paydays = {date.fromisoformat(row["payday"]) for row in vacation_rows if row["payday"]}
@@ -271,7 +278,7 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
         # Spare buffer money moved to the piggy bank («Лишнее в буфере»).
         for row in con.execute(
             "SELECT amount,movement_date FROM piggy_bank_movements WHERE user_id=? AND direction='deposit' "
-            "AND purpose IN ('from_buffer','payday_delay_repayment') AND movement_date BETWEEN ? AND ?",
+            "AND purpose IN ('from_buffer','payday_delay_repayment','payday_excess') AND movement_date BETWEEN ? AND ?",
             window,
         ):
             _add(buffer_out, date.fromisoformat(row["movement_date"]), cents(row["amount"]))
@@ -367,6 +374,7 @@ def build_input(uid: int, *, start: date, capital: float, months: int, today: da
     )
     extras = {
         "titles": {day: ", ".join(item["titles"]) or "Выплата" for day, item in schedule["paydays"].items()},
+        "payout_details": payout_details,
         "planned_payday": {day: item["amount"] for day, item in schedule["paydays"].items()},
         "payday_amount": payday_amount,
         "regular_payday": {day: item["regular"] for day, item in schedule["paydays"].items()},
@@ -676,7 +684,8 @@ def sync_cap_piggy(uid: int, start: date, today: date, moved: dict[date, int]) -
         # One calculation at a time: the home screen asks for several numbers
         # at once, and two parallel calculations would both find no deposit
         # for the day and both make it.
-        con.execute("BEGIN IMMEDIATE")
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
         existing = {
             date.fromisoformat(r["movement_date"]): (r["id"], cents(r["amount"]))
             for r in con.execute(
@@ -714,7 +723,21 @@ def compute(uid: int, *, force_enabled: bool = False) -> dict:
     waiting = delayed_payday or extras["waiting"]
     covered_until = max(payday_delays.covered_days(extras["delays"][delayed_payday]), default=None) if delayed_payday else None
     if extras["waiting"] or today in extras["vacation_forecast"] or pending_delays:
-        actual_inp, actual = _actual_run(inp, extras)
+        # On the first read, earlier periods may have no stored allocations yet.
+        # Skipping today's unconfirmed installment changes cycle reserves. Use
+        # the same earlier funding decisions we are about to persist, otherwise
+        # just refreshing the screen moves money between card and buffer.
+        actual_source = inp
+        if extras["waiting"] and not pending_delays and inp.cycles:
+            past = {start_day: values for start_day, values in result.to_store.items()
+                    if values[0] < extras["waiting"]}
+            if past:
+                actual_source = replace(
+                    inp,
+                    stored_allocations=inp.stored_allocations | {d: v[1] for d, v in past.items()},
+                    stored_cap_kept=inp.stored_cap_kept | {d: v[2] for d, v in past.items()},
+                )
+        actual_inp, actual = _actual_run(actual_source, extras)
     else:
         actual_inp, actual = plan_inp, result
     if enabled:
@@ -806,6 +829,8 @@ def compute(uid: int, *, force_enabled: bool = False) -> dict:
         row_kept = kept_by_cap(row.start, row.end)
         funded = row.funded
         payday = row.payday
+        details = extras["payout_details"].get(payday)
+        expected = extras["planned_payday"] if payday in extras["confirmed"] else extras["payday_amount"]
         delay = extras["delays"].get(payday)
         delay_pending = delay is not None and delay["received_on"] is None
         funding_on = payday_delays.funding_day(delay) if delay else None
@@ -855,6 +880,8 @@ def compute(uid: int, *, force_enabled: bool = False) -> dict:
                                if delay_pending else row.received),
             "forecast_received": amount(row.received),
             "payday_amount": amount(extras["payday_amount"].get(payday, 0)) if payday else 0.0,
+            "expected_amount": details["expected_amount"] if details else amount(expected.get(payday, 0)),
+            "payday_excess": (details["excess"] or 0) if details else 0,
             "planned_payday_amount": amount(extras["planned_payday"].get(payday, 0)) if payday else 0.0,
             "regular_payday_amount": amount(extras["regular_payday"].get(payday, 0)) if payday else 0.0,
             "vacation_funds": [part for part in extras["vacation_rows"] if part["payday"] == row.start.isoformat()],

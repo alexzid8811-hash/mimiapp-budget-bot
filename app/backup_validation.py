@@ -157,7 +157,7 @@ class Piggy(Record):
     purpose: Literal['transfer', 'today', 'cover_overspend', 'from_buffer', 'cap_excess',
                      'vacation_buffer', 'vacation_deposit', 'vacation_existing_deposit',
                      'payday_delay', 'payday_delay_return', 'payday_delay_edit_return',
-                     'payday_delay_repayment'] | None = None
+                     'payday_delay_repayment', 'payday_excess'] | None = None
     bill_payment_id: int | None = Field(default=None, gt=0)
     income_transaction_id: int | None = Field(default=None, gt=0)
     expense_transaction_id: int | None = Field(default=None, gt=0)
@@ -225,6 +225,10 @@ class DailyCap(Record):
 
 
 class CashflowIncomeOverride(Record):
+    expected_amount: float | None = Field(default=None, ge=0)
+    delay_card: float | None = Field(default=None, ge=0)
+    delay_kept: float | None = Field(default=None, ge=0)
+    excess_movement_id: int | None = Field(default=None, gt=0)
     period_start: date
     amount: float = Field(ge=0)
     confirmed: bool = False
@@ -382,7 +386,7 @@ MODELS = {'categories': Category, 'income_rules': Income, 'bill_rules': Bill,
 
 
 def validate_backup(payload):
-    if not isinstance(payload, dict) or type(payload.get('backup_version')) is not int or payload['backup_version'] not in range(1, 20):
+    if not isinstance(payload, dict) or type(payload.get('backup_version')) is not int or payload['backup_version'] not in range(1, 21):
         raise ValueError('Неподдерживаемая версия резервной копии')
     if payload.get('app') != 'mimiapp-budget-bot':
         raise ValueError('Этот файл создан другим приложением')
@@ -510,6 +514,30 @@ def validate_backup(payload):
         raise ValueError('Повторяющийся день задержки выплаты')
     confirmed_paydays = {row['period_start']: cents(row['amount'])
                          for row in data['cashflow_income_overrides'] if row['confirmed']}
+    excesses = {r['id']: r for r in data['piggy_bank_movements'] if r['purpose'] == 'payday_excess'}
+    delayed = {r['payday']: r for r in delays}
+    for payout in data['cashflow_income_overrides']:
+        if payload['backup_version'] < 20:
+            payout['delay_card'] = payout['delay_kept'] = payout['expected_amount'] = None
+        if payout['delay_card'] is None and payout['delay_kept'] is None and payout['excess_movement_id'] is None:
+            continue
+        payday = (date.fromisoformat(payout['period_start']) - timedelta(days=1)).isoformat()
+        delay = delayed.get(payday)
+        if payout['delay_card'] is not None or payout['delay_kept'] is not None:
+            if (not delay or not delay['funding_on'] or payout['expected_amount'] is None
+                    or payout['delay_card'] is None or payout['delay_kept'] is None):
+                raise ValueError('Неверное распределение задержанной выплаты')
+        if payout['excess_movement_id'] is None:
+            continue
+        movement = excesses.pop(payout['excess_movement_id'], None)
+        if (not movement or not payout['confirmed'] or payout['expected_amount'] is None
+                or movement['movement_date'] != (delay['received_on'] if delay else payday)
+                or movement['direction'] != 'deposit' or movement['source'] != 'external'
+                or movement['bill_payment_id'] or movement['income_transaction_id'] or movement['expense_transaction_id']
+                or cents(movement['amount']) != cents(payout['amount']) - cents(payout['expected_amount'])):
+            raise ValueError('Перевод превышения не соответствует выплате')
+    if excesses:
+        raise ValueError('Перевод превышения без связанной выплаты')
     repayments = {row['id']: row for row in data['piggy_bank_movements'] if row['purpose'] == 'payday_delay_repayment'}
     for row in delays:
         if not row['received_on']:

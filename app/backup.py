@@ -18,7 +18,7 @@ from .db import connect, ensure_user, user_scope
 
 
 router = APIRouter(prefix="/api/backup", tags=["backup"])
-BACKUP_VERSION = 19
+BACKUP_VERSION = 20
 
 SETTINGS_COLUMNS = (
     "currency",
@@ -68,7 +68,8 @@ TABLE_COLUMNS = {
         "id", "direction", "amount", "movement_date", "note", "source", "purpose",
         "bill_payment_id", "income_transaction_id", "expense_transaction_id", "vacation_id", "vacation_part", "created_at",
     ),
-    "cashflow_income_overrides": ("id", "period_start", "amount", "confirmed", "updated_at"),
+    "cashflow_income_overrides": ("id", "period_start", "amount", "confirmed", "updated_at",
+                                  "expected_amount", "delay_card", "delay_kept", "excess_movement_id"),
     "payday_delays": ("id", "payday", "daily", "extensions", "received_on", "funding_on", "repayment_movement_id"),
     "plan_history": ("id", "effective_date", "snapshot"),
     "card_allocations": ("id", "period_start", "funded_on", "amount", "cap_kept"),
@@ -321,10 +322,13 @@ def restore_user_data(user_id: int, payload: dict) -> dict:
             for row in data["cashflow_income_overrides"]:
                 con.execute(
                     "INSERT INTO cashflow_income_overrides"
-                    "(user_id,period_start,amount,confirmed,updated_at) VALUES(?,?,?,?,?)",
+                    "(user_id,period_start,amount,confirmed,updated_at,expected_amount,delay_card,delay_kept,"
+                    "excess_movement_id) VALUES(?,?,?,?,?,?,?,?,?)",
                     (
                         user_id, row["period_start"], row["amount"], int(bool(row.get("confirmed"))),
                         row.get("updated_at") or datetime.now(timezone.utc).isoformat(),
+                        row["expected_amount"], row["delay_card"], row["delay_kept"],
+                        piggy_ids.get(row["excess_movement_id"]),
                     ),
                 )
             for row in data["payday_delays"]:

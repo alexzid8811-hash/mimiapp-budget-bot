@@ -1370,3 +1370,42 @@ test('new piggy goal posts its title and target', async () => {
  assert.equal(request.method,'POST');
  assert.deepEqual(JSON.parse(request.body),{title:'Отпуск',target:50000});
 });
+
+test('payday over plan compares first, invalidates a changed amount and confirms the selected distribution', async () => {
+ const {sandbox,get,requests,responses}=setup();
+ const path='/api/cashflow/income-overrides/2026-10-08';
+ responses['/api/cashflow'].periods=[{
+  start:'2026-10-07',end:'2026-10-21',kind:'Зарплата',days:15,payday:'2026-10-07',
+  received_editable:true,income_pending:true,override_key:'2026-10-08',
+  payday_amount:60000,planned_payday_amount:60000,expected_amount:60000,
+  mandatory:10000,buffer:20000,to_card:21261.75
+ }];
+ responses[path+'/preview']={
+  expected_amount:60000,
+  forecast:{delay_repaid:5400,to_card:21600,to_piggy:13500,put_aside:24900},
+  piggy:{delay_repaid:5400,to_card:21600,to_piggy:22000,put_aside:16400}
+ };
+ await get('refreshBtn').listeners.click();
+ sandbox.window.confirmCashflowIncome('2026-10-08');
+ const submit=()=>get('cashflowIncomeForm').listeners.submit({preventDefault(){}});
+ const change=value=>{
+   get('cashflowIncomeAmount').value=value;
+   get('cashflowIncomeAmount').listeners.input();
+ };
+ change('70 000,00');
+ await submit();
+ assert.equal(get('cashflowIncomeChoices').hidden,false);
+ assert.equal(get('cashflowIncomeForecast').checked,true);
+ assert.match(get('cashflowIncomeRepaid').textContent,/5.400/);
+ assert.match(get('cashflowIncomePiggyDetails').textContent,/22.000/);
+ assert.equal(requests.filter(x=>x.url===path).length,0);
+ change('71 000,01');
+ assert.equal(get('cashflowIncomeChoices').hidden,true);
+ await submit();
+ assert.equal(requests.filter(x=>x.url===path+'/preview').length,2);
+ get('cashflowIncomePiggy').checked=true;
+ await submit();
+ const saved=requests.filter(x=>x.url===path);
+ assert.equal(saved.length,1);
+ assert.deepEqual(JSON.parse(saved[0].body),{amount:71000.01,confirmed:true,distribution:'piggy',expected_amount:60000,preview:responses[path+'/preview'].piggy});
+});

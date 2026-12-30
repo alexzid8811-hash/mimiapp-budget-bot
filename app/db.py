@@ -5,7 +5,7 @@ import logging
 import os
 import sqlite3
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 from pathlib import Path
@@ -344,10 +344,42 @@ def _provision(user_id: int) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def connect(user_id: int | None = None) -> sqlite3.Connection:
+_transaction: ContextVar[tuple[int, sqlite3.Connection] | None] = ContextVar("user_transaction", default=None)
+
+
+@contextmanager
+def user_transaction(uid: int, *, preview: bool = False):
+    """Share one user connection across nested engine calls, committing only at the outer boundary.
+    A preview runs the same writes against an isolated, disposable snapshot.
+    """
+    if _transaction.get() is not None:
+        raise RuntimeError("Nested user transaction")
+    if not user_db_path(uid).exists():
+        _provision(uid)
+    with closing(sqlite3.connect(":memory:") if preview else _open(user_db_path(uid))) as con:
+        if preview:
+            with closing(_open(user_db_path(uid))) as source:
+                source.backup(con)
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA foreign_keys = ON")
+        with user_scope(uid), con:
+            con.execute("BEGIN IMMEDIATE")
+            token = _transaction.set((uid, con))
+            try:
+                yield con
+            finally:
+                _transaction.reset(token)
+
+
+def connect(user_id: int | None = None) -> AbstractContextManager[sqlite3.Connection]:
     uid = _current_user.get() if user_id is None else int(user_id)
     if uid is None:
         raise RuntimeError("Не выбран пользователь: подключение к базе без user_id запрещено")
+    active = _transaction.get()
+    if active is not None:
+        if active[0] != uid:
+            raise RuntimeError("User mismatch in transaction")
+        return nullcontext(active[1])
     if not user_db_path(uid).exists():
         _provision(uid)
     return _open(user_db_path(uid))
@@ -648,6 +680,11 @@ def _prepare(con: sqlite3.Connection) -> None:
         ("vacations", "reserve_in_piggy", "INTEGER NOT NULL DEFAULT 0"),
         ("piggy_bank_movements", "vacation_id", "INTEGER REFERENCES vacations(id)"),
         ("piggy_bank_movements", "vacation_part", "TEXT"),
+        ("cashflow_income_overrides", "expected_amount", "REAL"),
+        ("cashflow_income_overrides", "delay_card", "REAL"),
+        ("cashflow_income_overrides", "delay_kept", "REAL"),
+        ("cashflow_income_overrides", "excess_movement_id",
+         "INTEGER REFERENCES piggy_bank_movements(id) ON DELETE SET NULL"),
         ("payday_delays", "funding_on", "TEXT"),
         ("payday_delays", "repayment_movement_id", "INTEGER REFERENCES piggy_bank_movements(id) ON DELETE SET NULL"),
     ):
@@ -657,6 +694,8 @@ def _prepare(con: sqlite3.Connection) -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS ux_vacation_piggy_part "
         "ON piggy_bank_movements(user_id,vacation_id,vacation_part) WHERE vacation_id IS NOT NULL"
     )
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_payday_excess ON cashflow_income_overrides"
+                "(user_id,excess_movement_id) WHERE excess_movement_id IS NOT NULL")
     allocation_columns = {row[1] for row in con.execute("PRAGMA table_info(card_allocations)")}
     if "cap_kept" not in allocation_columns:
         con.execute("ALTER TABLE card_allocations ADD COLUMN cap_kept REAL NOT NULL DEFAULT 0")

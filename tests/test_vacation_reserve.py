@@ -247,3 +247,20 @@ def test_future_vacation_receipt_cannot_increase_actual_piggy(client):
     assert client.post("/api/vacations", json=payload).status_code == 422
     assert client.get("/api/vacations").json() == []
     assert client.get("/api/piggy-bank").json()["balance"] == 0
+
+
+def test_payroll_excess_excludes_vacation_transfer(client, monkeypatch):
+    payload = {**vacation_payload("2026-09-21", "2026-09-22", payment_date="2026-09-16"), "reserve_in_piggy": True}
+    vid = client.post("/api/vacations", json=payload).json()["id"]
+    monkeypatch.setattr(clock, "today", lambda: date(2026, 10, 7))
+    row = buffer_period(client, "2026-10-07")
+    assert row["vacation_included"] == 11000
+    expected = row["planned_payday_amount"]
+    assert row["expected_amount"] == expected
+    assert client.post(f"/api/piggy-bank/vacations/{vid}/transfer", json={"part": "2026-09:salary"}).is_success
+    url = "/api/cashflow/income-overrides/2026-10-08"
+    response = client.put(url, json={"amount": expected + 1234, "confirmed": True, "distribution": "piggy"})
+    assert response.is_success, response.text
+    row = buffer_period(client, "2026-10-07")
+    assert row["payday_excess"] == 1234
+    assert row["received"] == round(expected + 1234 + 11000, 2)
